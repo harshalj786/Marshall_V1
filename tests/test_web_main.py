@@ -221,6 +221,92 @@ def test_activate_switches_only_to_a_listed_doc(tmp_path):
 
 
 # --------------------------------------------------------------------------
+# /evals/history — the same log, shaped into parallel series
+# --------------------------------------------------------------------------
+
+def case(id_, verdict="PASS", wall=1.0, gpu=None):
+    return {"id": id_, "verdict": verdict, "wall_seconds": wall, "vram_gpu_mib": gpu}
+
+
+def check(name, cases, status="PASS"):
+    return {"check": name, "status": status,
+            "record": {"schema_version": 5, "check": name, "model": "llama3.1",
+                       "num_ctx": 4096, "error": None, "cases": cases}}
+
+
+def write_log(path, *lines):
+    path.write_text("".join(
+        (line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines),
+        encoding="utf-8")
+    return path
+
+
+#: an old-format run: no settings, no run-level vram block, memory not built yet
+RUN_OLD = {"timestamp": "2026-11-12T13:13:00+00:00", "commit": "aaa", "dirty": False,
+           "checks": [check("routing", [case("math", wall=2.0, gpu=9000),
+                                        case("wiki", wall=3.0, gpu=9500)]),
+                      {"check": "memory", "status": "NOT-BUILT", "record": None}]}
+#: a current-format run where memory regressed
+RUN_FAIL = {"timestamp": "2026-11-23T11:34:00+00:00", "commit": "bbb", "dirty": True,
+            "settings": {"model": None, "num_ctx": None},
+            "vram": {"peak_gpu_mib": 11641},
+            "checks": [check("routing", [case("math", wall=1.5)]),
+                       check("memory", [case("pet", "KNOWN-BOUNDARY", 4.0),
+                                        case("diet", "FAIL", 6.0)], status="REGRESSION")]}
+#: a check that was asked for but could not run: no record, and that is a fail
+RUN_DOWN = {"timestamp": "2026-12-01T08:50:00+00:00", "commit": "ccc", "dirty": False,
+            "settings": {"model": "qwen3.5:9b", "num_ctx": 8192},
+            "checks": [{"check": "persona", "status": "COULD-NOT-RUN", "record": None,
+                        "reason": "ollama down"}]}
+
+
+def test_history_shapes_runs_into_aligned_series(tmp_path):
+    log = write_log(tmp_path / "runs.jsonl", RUN_OLD, '{"timestamp": "2026-11-2', RUN_FAIL,
+                    "[1, 2]", RUN_DOWN)
+    with client(runs_path=log) as c:
+        h = c.get("/evals/history").json()
+
+    assert h["count"] == 3 and h["skipped_lines"] == 2  # truncated line + non-object line
+    assert [r["commit"] for r in h["runs"]] == ["aaa", "bbb", "ccc"]  # oldest first
+    # settings.model is null or missing on two runs: the checks' own model fills in
+    assert [r["model"] for r in h["runs"]] == ["llama3.1", "llama3.1", "qwen3.5:9b"]
+    assert [r["num_ctx"] for r in h["runs"]] == [4096, 4096, 8192]  # ints, not "4096"
+
+    routing, memory, persona = (h["checks"][n] for n in ("routing", "memory", "persona"))
+    assert routing["passed"] == [True, True, None]
+    assert routing["wall_seconds"] == [5.0, 1.5, None]
+    # NOT-BUILT is "not in this run"; a FAIL case fails the check
+    assert memory["passed"] == [None, False, None]
+    assert memory["cases"] == [None, 2, None]
+    # asked for but could not run: False, never a gap that reads as fine
+    assert persona["passed"] == [None, None, False]
+
+    assert [r["passed"] for r in h["runs"]] == [True, False, False]
+    assert h["wall_seconds"] == [5.0, 11.5, None]
+    # the old run has no run-level peak, so it is derived from its cases, and says so
+    assert h["vram_peak_mib"] == [9500, 11641, None]
+    assert h["vram_peak_source"] == ["cases", "run", None]
+    # every series is aligned to runs
+    for series in [h["vram_peak_mib"], h["wall_seconds"],
+                   *(s for ch in h["checks"].values() for s in ch.values())]:
+        assert len(series) == h["count"]
+
+
+def test_history_last_n_keeps_the_newest_runs_oldest_first(tmp_path):
+    log = write_log(tmp_path / "runs.jsonl", RUN_OLD, RUN_FAIL, RUN_DOWN)
+    with client(runs_path=log) as c:
+        h = c.get("/evals/history?last=2").json()
+        assert c.get("/evals/history?last=0").status_code == 422
+    assert [r["commit"] for r in h["runs"]] == ["bbb", "ccc"]
+
+
+def test_history_with_no_log_is_empty_series(tmp_path):
+    with client(runs_path=tmp_path / "missing.jsonl") as c:
+        h = c.get("/evals/history").json()
+    assert h["count"] == 0 and h["runs"] == [] and h["checks"]["routing"]["passed"] == []
+
+
+# --------------------------------------------------------------------------
 # /health — eval_metrics' readers patched, so no network, no nvidia-smi
 # --------------------------------------------------------------------------
 

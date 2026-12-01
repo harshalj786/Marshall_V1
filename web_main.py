@@ -14,6 +14,7 @@ Routes:
     GET  /               static/index.html
     POST /chat           {message, thread_id} -> {answer, tools, timing}
     GET  /evals          eval_logs/runs.jsonl, newest first, records exactly as written
+    GET  /evals/history  the same runs, oldest first, shaped into plottable series
     GET  /health         live state for polling: Ollama up?, agent, document, model, VRAM
     POST /ingest         multipart PDF upload -> ingest -> Marshall now reads it
     GET  /docs           the documents Marshall can read, with chunk counts and which is active
@@ -40,7 +41,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -49,6 +50,7 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
 from scripts import eval_metrics  # noqa: E402
+from scripts.eval_contract import CheckRecord, record_passed  # noqa: E402
 from scripts.eval_metrics import turn_timing  # noqa: E402
 
 STATIC_DIR = REPO / "static"
@@ -194,19 +196,149 @@ def tools_fired(messages: list) -> list:
     return fired
 
 
-def read_runs(path: Path = RUNS_LOG) -> list:
-    """Every run line, newest first. A line that will not parse is skipped, not fatal."""
+def load_runs(path: Path = RUNS_LOG) -> tuple:
+    """(runs oldest first, lines skipped). The ONE place runs.jsonl is read.
+
+    The log is appended one run at a time, so a crash mid-write can leave a truncated
+    last line. That line, or any line that is not a JSON object, is skipped and counted:
+    one bad line must not take every other run down with it.
+    """
     if not path.exists():
-        return []
-    runs = []
+        return [], 0
+    runs, skipped = [], 0
     for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            try:
-                runs.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    runs.reverse()  # appended in time order, so the last line is the newest run
-    return runs
+        if not line.strip():
+            continue
+        try:
+            run = json.loads(line)
+        except json.JSONDecodeError:
+            skipped += 1
+            continue
+        if isinstance(run, dict):
+            runs.append(run)
+        else:
+            skipped += 1
+    return runs, skipped
+
+
+def read_runs(path: Path = RUNS_LOG) -> list:
+    """Every run line, newest first, exactly as written. Bad lines are skipped."""
+    runs, _ = load_runs(path)
+    return runs[::-1]  # appended in time order, so the last line is the newest run
+
+
+#: the checks Feature 2's Done-when names, always present in /evals/history (in this
+#: order) so the dashboard can draw them before a run of each exists. Any other check
+#: found in the log is appended after them.
+HISTORY_CHECKS = ("routing", "memory", "persona")
+#: scripts/run_evals.py ST_NOT_BUILT: the check had no script yet. Not a failure, since
+#: there was nothing to run, so it reads as "not in this run", like one left out by --only
+NOT_BUILT = "NOT-BUILT"
+
+
+def _check_point(entry: Optional[dict]) -> tuple:
+    """(passed, wall_seconds, case count) for one check in one run.
+
+    passed: True/False by eval_contract.record_passed (it ran, it ran something, nothing
+    FAIL/ERROR); None when the check was not part of the run. A check that was asked
+    for but could not run has no record, and that is False, never a silent gap.
+    """
+    if entry is None or entry.get("status") == NOT_BUILT:
+        return None, None, None
+    raw = entry.get("record")
+    if not isinstance(raw, dict):
+        return False, None, 0
+    try:
+        record = CheckRecord.from_dict(raw)
+    except Exception:
+        return False, None, None  # an unreadable record did not demonstrably pass
+    cases = record.cases
+    wall = sum(c.wall_seconds for c in cases) if cases else None
+    return record_passed(record), wall, len(cases)
+
+
+def _distinct(values):
+    """The one value the checks agree on, kept as its own type (4096 stays an int).
+
+    Checks in one run disagreeing is possible in principle; then the values are joined
+    into one string, so the disagreement is visible instead of one value winning.
+    """
+    seen = []
+    for v in values:
+        if v is not None and v not in seen:
+            seen.append(v)
+    if not seen:
+        return None
+    return seen[0] if len(seen) == 1 else ", ".join(map(str, seen))
+
+
+def shape_history(runs: list, skipped: int = 0) -> dict:
+    """Runs (oldest first) as parallel arrays: index i of every series is runs[i].
+
+    Pure. Every series has exactly len(runs) entries, with None where a run has no
+    value, so a chart can zip any series against `runs` without re-aligning anything.
+    """
+    names = list(HISTORY_CHECKS)
+    for run in runs:
+        for entry in run.get("checks") or []:
+            if isinstance(entry, dict) and entry.get("check") not in names:
+                names.append(entry.get("check"))
+
+    out_runs, vram, vram_source, wall_total = [], [], [], []
+    checks = {n: {"passed": [], "wall_seconds": [], "cases": []} for n in names}
+    for i, run in enumerate(runs):
+        entries = {e.get("check"): e for e in run.get("checks") or [] if isinstance(e, dict)}
+        records = [e.get("record") for e in entries.values()
+                   if isinstance(e.get("record"), dict)]
+        settings = run.get("settings") or {}
+
+        verdicts, walls = [], []
+        for name in names:
+            passed, wall, count = _check_point(entries.get(name))
+            checks[name]["passed"].append(passed)
+            checks[name]["wall_seconds"].append(wall)
+            checks[name]["cases"].append(count)
+            if passed is not None:
+                verdicts.append(passed)
+            if wall is not None:
+                walls.append(wall)
+
+        out_runs.append({
+            "index": i,
+            "timestamp": run.get("timestamp"),
+            "commit": run.get("commit"),
+            "dirty": run.get("dirty"),
+            # settings.model is null when --model was not passed; the checks report the
+            # model they actually ran, which is the truer answer either way
+            "model": settings.get("model") or _distinct(r.get("model") for r in records),
+            "num_ctx": settings.get("num_ctx") or _distinct(r.get("num_ctx") for r in records),
+            "exit_code": run.get("exit_code"),
+            "passed": all(verdicts) if verdicts else None,
+        })
+        wall_total.append(sum(walls) if walls else None)
+
+        # runs written before the run-level vram block still carry every case's
+        # whole-GPU reading; the max of those is the case part of the runner's own rule
+        # (run_evals.run_peak_gpu), and vram_peak_source says which value is which
+        peak = (run.get("vram") or {}).get("peak_gpu_mib")
+        source = "run" if peak is not None else None
+        if peak is None:
+            readings = [c.get("vram_gpu_mib") for r in records for c in r.get("cases") or []
+                        if isinstance(c, dict) and c.get("vram_gpu_mib") is not None]
+            if readings:
+                peak, source = max(readings), "cases"
+        vram.append(peak)
+        vram_source.append(source)
+
+    return {
+        "count": len(runs),
+        "skipped_lines": skipped,
+        "runs": out_runs,
+        "checks": checks,
+        "vram_peak_mib": vram,
+        "vram_peak_source": vram_source,
+        "wall_seconds": wall_total,
+    }
 
 
 def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPipeline] = None,
@@ -280,6 +412,14 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
     @app.get("/evals")
     def evals():
         return read_runs(runs_path)
+
+    @app.get("/evals/history")
+    def evals_history(last: Optional[int] = Query(None, ge=1)):
+        """Oldest first; `?last=N` keeps the newest N runs (still oldest first)."""
+        runs, skipped = load_runs(runs_path)
+        if last is not None:
+            runs = runs[-last:]
+        return shape_history(runs, skipped)
 
     @app.get("/health")
     def health():
