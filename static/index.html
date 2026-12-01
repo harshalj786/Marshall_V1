@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marshall</title>
+<style>
+  :root { --bg:#14161a; --panel:#1c1f25; --line:#2c3038; --text:#d8dbe0; --dim:#8a909b;
+          --accent:#6ea8fe; --pass:#5cc98a; --fail:#ef6b6b; --warn:#e0b354; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; align-items:center; gap:4px; padding:8px 16px;
+           border-bottom:1px solid var(--line); }
+  header h1 { font-size:15px; margin:0 16px 0 0; }
+  .tab { background:none; border:none; color:var(--dim); padding:6px 12px; cursor:pointer;
+         font:inherit; border-radius:6px; }
+  .tab.on { color:var(--text); background:var(--panel); }
+  main { flex:1; overflow:hidden; display:flex; }
+  section { flex:1; display:none; flex-direction:column; overflow:hidden; }
+  section.on { display:flex; }
+
+  #log { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:12px; }
+  .msg { max-width:760px; padding:10px 14px; border-radius:10px; white-space:pre-wrap;
+         word-wrap:break-word; }
+  .user { align-self:flex-end; background:#253148; }
+  .bot { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .bot.err { border-color:var(--fail); color:var(--fail); }
+  .bot.wait { color:var(--dim); font-style:italic; }
+  details { margin-top:8px; font-size:12px; color:var(--dim); white-space:normal; }
+  summary { cursor:pointer; }
+  .tool { margin:6px 0; padding:6px 8px; background:var(--bg); border-radius:6px; }
+  .tool b { color:var(--accent); }
+  pre { margin:4px 0 0; white-space:pre-wrap; word-break:break-word;
+        font:12px/1.4 ui-monospace, Consolas, monospace; color:var(--text);
+        max-height:200px; overflow:auto; }
+  form { display:flex; gap:8px; padding:12px 16px; border-top:1px solid var(--line); }
+  input { flex:1; background:var(--panel); border:1px solid var(--line); color:var(--text);
+          border-radius:8px; padding:10px 12px; font:inherit; }
+  input:focus { outline:none; border-color:var(--accent); }
+  button.send { background:var(--accent); color:#0b1020; border:none; border-radius:8px;
+                padding:0 18px; font:inherit; font-weight:600; cursor:pointer; }
+  button.send:disabled { opacity:.5; cursor:default; }
+
+  #lab { overflow-y:auto; padding:16px; }
+  #lab table { border-collapse:collapse; width:100%; margin-bottom:6px; }
+  #lab th, #lab td { text-align:left; padding:6px 10px; border-bottom:1px solid var(--line);
+                     vertical-align:top; }
+  #lab th { color:var(--dim); font-weight:500; font-size:12px; }
+  .run { background:var(--panel); border:1px solid var(--line); border-radius:10px;
+         padding:12px 14px; margin-bottom:14px; }
+  .run h3 { margin:0 0 8px; font-size:14px; font-weight:600; display:flex; gap:12px;
+            flex-wrap:wrap; align-items:baseline; }
+  .run h3 span { color:var(--dim); font-weight:400; font-size:12px; }
+  .PASS { color:var(--pass); } .FAIL, .ERROR { color:var(--fail); }
+  .KNOWN-BOUNDARY { color:var(--warn); } .muted { color:var(--dim); }
+  code { font:12px ui-monospace, Consolas, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Marshall</h1>
+  <button class="tab on" data-tab="chat">Chat</button>
+  <button class="tab" data-tab="lab">Lab</button>
+</header>
+<main>
+  <section id="chat" class="on">
+    <div id="log"></div>
+    <form id="form">
+      <input id="input" autocomplete="off" placeholder="Ask Marshall…" autofocus>
+      <button class="send" id="send">Send</button>
+    </form>
+  </section>
+  <section id="lab"><p class="muted">Loading eval runs…</p></section>
+</main>
+
+<script>
+// Everything from the server is inserted with textContent, never innerHTML:
+// tool results are web pages and documents, and must not run in this page.
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = text;
+  return n;
+};
+
+// ---- tabs ----
+document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tab, section").forEach(n => n.classList.remove("on"));
+  b.classList.add("on");
+  document.getElementById(b.dataset.tab).classList.add("on");
+});
+
+// ---- chat ----
+const threadId = "web-" + Date.now().toString(36);   // one conversation per page load
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const send = document.getElementById("send");
+
+function bubble(cls, text) {
+  const n = el("div", "msg " + cls, text);
+  log.appendChild(n);
+  log.scrollTop = log.scrollHeight;
+  return n;
+}
+
+const secs = v => v === null || v === undefined ? "–" : v.toFixed(2) + " s";
+
+function traceBlock(data, wallMs) {
+  const d = el("details");
+  const t = data.timing || {};
+  const names = data.tools.map(x => x.name).join(", ") || "no tools";
+  d.appendChild(el("summary", null, `${names} · ${(wallMs / 1000).toFixed(2)} s`));
+  for (const tool of data.tools) {
+    const box = el("div", "tool");
+    box.appendChild(el("b", null, tool.name));
+    box.appendChild(el("pre", null, "args: " + JSON.stringify(tool.args)));
+    box.appendChild(el("pre", null, tool.result === null ? "(no result)" : tool.result));
+    d.appendChild(box);
+  }
+  d.appendChild(el("div", null,
+    `round trip ${(wallMs / 1000).toFixed(2)} s · model ${secs(t.model_seconds)}` +
+    ` · load ${secs(t.load_seconds)} · tokens ${t.prompt_tokens ?? "–"} in /` +
+    ` ${t.output_tokens ?? "–"} out`));
+  return d;
+}
+
+document.getElementById("form").onsubmit = async e => {
+  e.preventDefault();
+  const message = input.value.trim();
+  if (!message) return;
+  input.value = "";
+  send.disabled = true;
+  bubble("user", message);
+  const wait = bubble("bot wait", "thinking…");
+  const started = performance.now();
+  try {
+    const r = await fetch("/chat", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({message, thread_id: threadId}),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.statusText);
+    wait.className = "msg bot";
+    wait.textContent = data.answer || "(empty answer)";
+    wait.appendChild(traceBlock(data, performance.now() - started));
+  } catch (err) {
+    wait.className = "msg bot err";
+    wait.textContent = "error: " + err.message;
+  } finally {
+    send.disabled = false;
+    input.focus();
+    log.scrollTop = log.scrollHeight;
+  }
+};
+
+// ---- lab ----
+const BAD = ["FAIL", "ERROR"];
+// the repo's own pass rule (scripts/eval_contract.record_passed): it ran, it ran
+// something, and no case is FAIL or ERROR
+const checkPassed = c => !!c.record && !c.record.error && c.record.cases.length > 0
+  && !c.record.cases.some(x => BAD.includes(x.verdict));
+
+function runCard(run) {
+  const card = el("div", "run");
+  const passed = run.checks.length > 0 && run.checks.every(checkPassed);
+  const model = run.settings?.model
+    || [...new Set(run.checks.map(c => c.record?.model).filter(Boolean))].join(", ") || "?";
+  const ctx = run.settings?.num_ctx
+    || [...new Set(run.checks.map(c => c.record?.num_ctx).filter(Boolean))].join(", ");
+  const h = el("h3");
+  h.appendChild(el("b", passed ? "PASS" : "FAIL", passed ? "PASS" : "FAIL"));
+  h.appendChild(el("span", null, new Date(run.timestamp).toLocaleString()));
+  const commit = el("span");
+  commit.appendChild(el("code", null, (run.commit || "?").slice(0, 7)));
+  if (run.dirty) commit.appendChild(document.createTextNode(" (dirty)"));
+  h.appendChild(commit);
+  h.appendChild(el("span", null, model + (ctx ? " @ ctx " + ctx : "")));
+  const peak = run.vram?.peak_gpu_mib;
+  if (peak !== null && peak !== undefined) h.appendChild(el("span", null, `VRAM peak ${peak} MiB`));
+  if (run.fit) h.appendChild(el("span", run.fit.passed ? "PASS" : "FAIL",
+                                 "FIT " + (run.fit.passed ? "PASS" : "FAIL")));
+  card.appendChild(h);
+
+  const table = el("table");
+  const head = el("tr");
+  ["check", "verdict", "cases", "wall", ""].forEach(t => head.appendChild(el("th", null, t)));
+  table.appendChild(head);
+  for (const c of run.checks) {
+    const tr = el("tr");
+    const cases = c.record?.cases || [];
+    const ok = checkPassed(c);
+    tr.appendChild(el("td", null, c.check));
+    tr.appendChild(el("td", ok ? "PASS" : "FAIL", ok ? "PASS" : (c.status || "FAIL")));
+    const counts = {};
+    cases.forEach(x => counts[x.verdict] = (counts[x.verdict] || 0) + 1);
+    tr.appendChild(el("td", "muted",
+      Object.entries(counts).map(([k, v]) => `${v} ${k}`).join(", ") || "–"));
+    const wall = cases.reduce((s, x) => s + (x.wall_seconds || 0), 0);
+    tr.appendChild(el("td", null, cases.length ? wall.toFixed(1) + " s" : "–"));
+    const detail = el("td");
+    if (cases.length) {
+      const d = el("details");
+      d.appendChild(el("summary", null, "cases"));
+      const t = el("table");
+      for (const x of cases) {
+        const r = el("tr");
+        r.appendChild(el("td", null, x.id));
+        r.appendChild(el("td", x.verdict, x.verdict));
+        r.appendChild(el("td", null, secs(x.wall_seconds)));
+        r.appendChild(el("td", "muted", x.detail || x.error || ""));
+        t.appendChild(r);
+      }
+      d.appendChild(t);
+      detail.appendChild(d);
+    } else if (c.reason || c.record?.error) {
+      detail.appendChild(el("span", "muted", c.reason || c.record.error));
+    }
+    tr.appendChild(detail);
+    table.appendChild(tr);
+  }
+  card.appendChild(table);
+  return card;
+}
+
+(async () => {
+  const lab = document.getElementById("lab");
+  try {
+    const r = await fetch("/evals");
+    const runs = await r.json();
+    lab.textContent = "";
+    if (!runs.length) lab.appendChild(el("p", "muted", "No eval runs in eval_logs/runs.jsonl yet."));
+    runs.forEach(run => lab.appendChild(runCard(run)));
+  } catch (err) {
+    lab.textContent = "";
+    lab.appendChild(el("p", "FAIL", "could not load /evals: " + err.message));
+  }
+})();
+</script>
+</body>
+</html>

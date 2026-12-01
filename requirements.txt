@@ -59,6 +59,10 @@ argon2-cffi==25.1.0                    # admin_session.py — admin password has
 # --- Shared -------------------------------------------------------------------
 pydantic==2.12.4                       # mqr output schema, tool arg schemas
 
+# --- Web UI -------------------------------------------------------------------
+fastapi==0.123.9                       # web_main.py — local Chat + Lab page
+uvicorn==0.38.0                        # serves web_main:app
+
 # --- Voice (V1a) --------------------------------------------------------------
 # Same scoping rule as the langchain block above: direct imports, plus the
 # transitive packages that are the actual risk surface. Here that is the three
