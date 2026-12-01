@@ -62,6 +62,8 @@ logs/
 voice_logs/
 # eval run history (scripts/run_evals.py): same reasoning — one machine's measurements.
 eval_logs/
+# PDFs uploaded through the web UI (web_main.py /ingest): untrusted user files, not source
+uploads/
 
 # Temporary files
 *.tmp

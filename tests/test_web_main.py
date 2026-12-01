@@ -102,6 +102,124 @@ def test_evals_with_no_log_is_an_empty_list():
         assert c.get("/evals").json() == []
 
 
+# --------------------------------------------------------------------------
+# /ingest and /docs — the real ingestion and agent build replaced by FakePipeline
+# --------------------------------------------------------------------------
+
+PDF = b"%PDF-1.4\n%fake but magic-correct\n"
+DEFAULT = "test_pdf's/default.pdf"
+
+
+class FakePipeline:
+    """Same three calls as web_main.DocPipeline; records what it was asked to do."""
+
+    def __init__(self, chunks=7, ingest_error=None):
+        self.chunks = chunks
+        self.ingest_error = ingest_error
+        self.ingested = []
+        self.built = []
+        self.counts = {DEFAULT: 12}
+
+    def ingest(self, path):
+        if self.ingest_error:
+            raise self.ingest_error
+        assert Path(path).read_bytes().startswith(b"%PDF-"), "ingest must get the saved file"
+        self.ingested.append(path)
+        self.counts[path] = self.chunks
+        return "collection"
+
+    def chunk_count(self, path):
+        return self.counts.get(path, 0)
+
+    def build_agent(self, path):
+        self.built.append(path)
+        return FakeAgent()
+
+
+def doc_client(tmp_path, pipeline, **kw):
+    app = create_app(agent=FakeAgent(), runs_path=tmp_path / "none.jsonl", pipeline=pipeline,
+                     upload_dir=tmp_path / "uploads", default_doc=DEFAULT, **kw)
+    return TestClient(app)
+
+
+def upload(c, name="report.pdf", data=PDF):
+    return c.post("/ingest", files={"file": (name, data, "application/pdf")})
+
+
+def test_ingest_saves_ingests_and_switches_marshall_to_the_new_doc(tmp_path):
+    pipe = FakePipeline(chunks=7)
+    with doc_client(tmp_path, pipe) as c:
+        r = upload(c)
+        docs = c.get("/docs").json()
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["ok"] and body["filename"] == "report.pdf" and body["chunks"] == 7
+    assert "conversation was reset" in body["note"]
+    saved = tmp_path / "uploads" / "report.pdf"
+    assert saved.read_bytes() == PDF
+    # the path handed to ingestion is the path the new agent is built over — the
+    # collection name is derived from it, so the two must be the same string
+    assert pipe.ingested == [saved.as_posix()] and pipe.built == [saved.as_posix()]
+    assert docs["active"] == saved.as_posix()
+    assert [(d["name"], d["chunks"], d["active"]) for d in docs["docs"]] == [
+        ("default.pdf", 12, False), ("report.pdf", 7, True)]
+
+
+def test_ingest_rejects_non_pdfs_and_oversize_files(tmp_path):
+    pipe = FakePipeline()
+    with doc_client(tmp_path, pipe, max_upload_bytes=100) as c:
+        assert upload(c, name="notes.txt").status_code == 400
+        assert upload(c, name="evil.pdf", data=b"MZ\x90\x00 not a pdf").status_code == 400
+        assert upload(c, data=PDF + b"x" * 200).status_code == 413
+    assert pipe.ingested == [] and pipe.built == []
+    assert not list((tmp_path / "uploads").glob("*"))  # nothing rejected was saved
+
+
+def test_upload_name_cannot_escape_the_upload_folder(tmp_path):
+    with doc_client(tmp_path, FakePipeline()) as c:
+        r = upload(c, name="..\\..\\../etc/passwd.pdf")
+    assert r.status_code == 200
+    assert r.json()["filename"] == "passwd.pdf"
+    assert (tmp_path / "uploads" / "passwd.pdf").exists()
+
+
+def test_failed_ingest_leaves_no_file_and_keeps_the_current_doc(tmp_path):
+    pipe = FakePipeline(ingest_error=RuntimeError("bad xref table"))
+    with doc_client(tmp_path, pipe) as c:
+        r = upload(c)
+        docs = c.get("/docs").json()
+    assert r.status_code == 422 and "bad xref table" in r.json()["detail"]
+    assert not (tmp_path / "uploads" / "report.pdf").exists()
+    assert pipe.built == [] and docs["active"] == DEFAULT
+
+
+def test_a_pdf_with_no_text_is_a_failure_not_a_silent_empty_doc(tmp_path):
+    pipe = FakePipeline(chunks=0)
+    with doc_client(tmp_path, pipe) as c:
+        r = upload(c)
+    assert r.status_code == 422 and "scanned" in r.json()["detail"]
+    assert pipe.built == []
+
+
+def test_a_different_file_with_the_same_name_does_not_overwrite(tmp_path):
+    with doc_client(tmp_path, FakePipeline()) as c:
+        upload(c)
+        r = upload(c, data=PDF + b"version 2")
+    assert r.json()["filename"] == "report-2.pdf"
+    assert (tmp_path / "uploads" / "report.pdf").read_bytes() == PDF
+
+
+def test_activate_switches_only_to_a_listed_doc(tmp_path):
+    pipe = FakePipeline()
+    with doc_client(tmp_path, pipe) as c:
+        upload(c)
+        assert c.post("/docs/activate", json={"path": "C:/Windows/win.ini"}).status_code == 404
+        r = c.post("/docs/activate", json={"path": DEFAULT})
+        docs = c.get("/docs").json()
+    assert r.status_code == 200 and r.json()["active"]
+    assert pipe.built[-1] == DEFAULT and docs["active"] == DEFAULT
+
+
 def test_index_is_served():
     with client() as c:
         r = c.get("/")

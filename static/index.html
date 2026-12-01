@@ -55,6 +55,27 @@
   .run h3 span { color:var(--dim); font-weight:400; font-size:12px; }
   .PASS { color:var(--pass); } .FAIL, .ERROR { color:var(--fail); }
   .KNOWN-BOUNDARY { color:var(--warn); } .muted { color:var(--dim); }
+
+  #reading { margin-left:auto; color:var(--dim); font-size:12px; }
+  #reading b { color:var(--text); font-weight:500; }
+  .note { align-self:center; color:var(--dim); font-size:12px; font-style:italic; }
+  #docs { overflow-y:auto; padding:16px; gap:16px; }
+  .upload { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:14px;
+            background:var(--panel); border:1px dashed var(--line); border-radius:10px; }
+  .upload input[type=file] { flex:1; min-width:220px; padding:6px; }
+  #upload-status { min-height:1.5em; font-size:13px; }
+  #upload-status.busy { color:var(--accent); }
+  #upload-status.ok { color:var(--pass); }
+  #upload-status.err { color:var(--fail); }
+  #doc-table { border-collapse:collapse; width:100%; }
+  #doc-table th, #doc-table td { text-align:left; padding:8px 10px;
+                                 border-bottom:1px solid var(--line); }
+  #doc-table th { color:var(--dim); font-weight:500; font-size:12px; }
+  .badge { color:var(--pass); font-size:12px; }
+  button.small { background:var(--panel); color:var(--text); border:1px solid var(--line);
+                 border-radius:6px; padding:3px 10px; font:inherit; font-size:12px;
+                 cursor:pointer; }
+  button.small:disabled { opacity:.5; cursor:default; }
   code { font:12px ui-monospace, Consolas, monospace; }
 </style>
 </head>
@@ -62,7 +83,9 @@
 <header>
   <h1>Marshall</h1>
   <button class="tab on" data-tab="chat">Chat</button>
+  <button class="tab" data-tab="docs">Docs</button>
   <button class="tab" data-tab="lab">Lab</button>
+  <span id="reading"></span>
 </header>
 <main>
   <section id="chat" class="on">
@@ -71,6 +94,20 @@
       <input id="input" autocomplete="off" placeholder="Ask Marshall…" autofocus>
       <button class="send" id="send">Send</button>
     </form>
+  </section>
+  <section id="docs">
+    <form class="upload" id="upload-form">
+      <input type="file" id="upload-file" accept=".pdf,application/pdf">
+      <button class="send" id="upload-btn">Upload &amp; ingest</button>
+    </form>
+    <div id="upload-status" class="muted">
+      PDF only, up to 25 MB. Marshall reads one document at a time: uploading switches Marshall
+      to the new one and starts a fresh conversation.
+    </div>
+    <table id="doc-table">
+      <thead><tr><th>document</th><th>chunks</th><th></th></tr></thead>
+      <tbody id="doc-rows"><tr><td colspan="3" class="muted">Loading…</td></tr></tbody>
+    </table>
   </section>
   <section id="lab"><p class="muted">Loading eval runs…</p></section>
 </main>
@@ -93,7 +130,8 @@ document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
 });
 
 // ---- chat ----
-const threadId = "web-" + Date.now().toString(36);   // one conversation per page load
+const newThread = () => "web-" + Date.now().toString(36);
+let threadId = newThread();   // one conversation per page load, and per document switch
 const log = document.getElementById("log");
 const input = document.getElementById("input");
 const send = document.getElementById("send");
@@ -154,6 +192,116 @@ document.getElementById("form").onsubmit = async e => {
     log.scrollTop = log.scrollHeight;
   }
 };
+
+// ---- docs ----
+const docRows = document.getElementById("doc-rows");
+const uploadStatus = document.getElementById("upload-status");
+const uploadBtn = document.getElementById("upload-btn");
+const uploadFile = document.getElementById("upload-file");
+
+function setStatus(cls, text) {
+  uploadStatus.className = cls;
+  uploadStatus.textContent = text;
+}
+
+function showReading(name) {
+  const r = document.getElementById("reading");
+  r.textContent = "";
+  if (!name) return;
+  r.appendChild(document.createTextNode("reading "));
+  r.appendChild(el("b", null, name));
+}
+
+// the server built a new agent, so the old conversation is gone: say so, and use a
+// new thread id so nothing pretends to continue it
+function documentChanged(note) {
+  threadId = newThread();
+  bubble("note", note);
+}
+
+async function refreshDocs() {
+  try {
+    const r = await fetch("/docs");
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.statusText);
+    docRows.textContent = "";
+    for (const d of data.docs) {
+      const tr = el("tr");
+      const name = el("td", null, d.name);
+      if (!d.uploaded) name.appendChild(el("span", "muted", "  (default)"));
+      tr.appendChild(name);
+      tr.appendChild(el("td", null, d.chunks === null ? "?" : String(d.chunks)));
+      const action = el("td");
+      if (d.active) {
+        action.appendChild(el("span", "badge", "● active"));
+        showReading(d.name);
+      } else {
+        const b = el("button", "small", "Use");
+        b.onclick = () => activate(d.path, b);
+        action.appendChild(b);
+      }
+      tr.appendChild(action);
+      docRows.appendChild(tr);
+    }
+  } catch (err) {
+    docRows.textContent = "";
+    const tr = el("tr");
+    const td = el("td", "FAIL", "could not load /docs: " + err.message);
+    td.colSpan = 3;
+    tr.appendChild(td);
+    docRows.appendChild(tr);
+  }
+}
+
+async function activate(path, button) {
+  button.disabled = true;
+  setStatus("busy", "switching…");
+  try {
+    const r = await fetch("/docs/activate", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({path}),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.statusText);
+    setStatus("ok", data.note);
+    documentChanged(data.note);
+  } catch (err) {
+    setStatus("err", "error: " + err.message);
+  } finally {
+    refreshDocs();
+  }
+}
+
+document.getElementById("upload-form").onsubmit = async e => {
+  e.preventDefault();
+  const file = uploadFile.files[0];
+  if (!file) { setStatus("err", "choose a PDF first"); return; }
+  if (!file.name.toLowerCase().endsWith(".pdf")) { setStatus("err", "only .pdf files"); return; }
+  const body = new FormData();
+  body.append("file", file);
+  uploadBtn.disabled = true;
+  const started = performance.now();
+  const tick = () => setStatus("busy",
+    `ingesting ${file.name}… ${Math.round((performance.now() - started) / 1000)} s`);
+  tick();
+  const timer = setInterval(tick, 1000);   // fetch has no upload progress; show it's alive
+  try {
+    const r = await fetch("/ingest", {method: "POST", body});
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.statusText);
+    setStatus("ok", data.note);
+    documentChanged(data.note);
+    uploadFile.value = "";
+  } catch (err) {
+    setStatus("err", "error: " + err.message);
+  } finally {
+    clearInterval(timer);
+    uploadBtn.disabled = false;
+    refreshDocs();
+  }
+};
+
+refreshDocs();
 
 // ---- lab ----
 const BAD = ["FAIL", "ERROR"];

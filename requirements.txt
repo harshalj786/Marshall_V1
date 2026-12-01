@@ -62,6 +62,7 @@ pydantic==2.12.4                       # mqr output schema, tool arg schemas
 # --- Web UI -------------------------------------------------------------------
 fastapi==0.123.9                       # web_main.py — local Chat + Lab page
 uvicorn==0.38.0                        # serves web_main:app
+python-multipart==0.0.20               # FastAPI's form/file parsing, for POST /ingest
 
 # --- Voice (V1a) --------------------------------------------------------------
 # Same scoping rule as the langchain block above: direct imports, plus the
