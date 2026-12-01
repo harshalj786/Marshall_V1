@@ -14,6 +14,7 @@ Routes:
     GET  /               static/index.html
     POST /chat           {message, thread_id} -> {answer, tools, timing}
     GET  /evals          eval_logs/runs.jsonl, newest first, records exactly as written
+    GET  /health         live state for polling: Ollama up?, agent, document, model, VRAM
     POST /ingest         multipart PDF upload -> ingest -> Marshall now reads it
     GET  /docs           the documents Marshall can read, with chunk counts and which is active
     POST /docs/activate  {path} -> Marshall reads that (already ingested) document instead
@@ -47,6 +48,7 @@ from pydantic import BaseModel
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
+from scripts import eval_metrics  # noqa: E402
 from scripts.eval_metrics import turn_timing  # noqa: E402
 
 STATIC_DIR = REPO / "static"
@@ -58,6 +60,12 @@ UPLOAD_DIR = Path("uploads")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 #: every real PDF starts with this; a renamed .exe or .html does not
 PDF_MAGIC = b"%PDF-"
+
+#: /health is polled every few seconds, so every reading it takes is bounded. Ollama's
+#: /api/ps answers in milliseconds when up and refuses instantly when down; the timeout
+#: only matters for a server that accepts the connection and then hangs.
+HEALTH_OLLAMA_TIMEOUT_S = 1.0
+HEALTH_GPU_TIMEOUT_S = 2.0
 
 
 class ChatRequest(BaseModel):
@@ -113,6 +121,17 @@ class DocPipeline:
     def build_agent(self, path: str):
         from chat_main import build_agent
         return build_agent(path, self._guest())
+
+
+def agent_model(agent) -> Optional[str]:
+    """The model name the agent generates with, read off its bound ChatOllama.
+
+    AgentGraph keeps no `model` attribute; `agent.llm` is `ChatOllama.bind_tools(...)`,
+    a binding whose `.bound` is the ChatOllama itself. Read defensively: a fake or a
+    differently-built agent gives None rather than an error in a health check.
+    """
+    llm = getattr(agent, "llm", None)
+    return getattr(getattr(llm, "bound", llm), "model", None)
 
 
 def safe_pdf_name(filename: str) -> str:
@@ -198,6 +217,8 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
         default_doc = DEFAULT_DOCUMENT
     pipeline = pipeline or DocPipeline()
     state = {"agent": agent, "active": default_doc}
+    #: a card's total memory never changes, so nvidia-smi is asked once, not every poll
+    gpu_total = {"mib": None}
     #: one turn at a time: one GPU, one model, and a thread's checkpoint must not be
     #: written by two turns at once. Swapping the agent takes it too, so a switch never
     #: lands in the middle of a turn.
@@ -259,6 +280,45 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
     @app.get("/evals")
     def evals():
         return read_runs(runs_path)
+
+    @app.get("/health")
+    def health():
+        """Live state, cheap enough to poll. No model call, no graph, no lock, no writes.
+
+        Never takes turn_lock: a health check that waited behind a 10-second turn would
+        report a busy server as a hung one. Every reading degrades to None/False on its
+        own, so a down Ollama or a missing GPU is reported, never raised.
+        """
+        # /api/ps lists loaded models without generating anything: None = unreachable,
+        # {} = up with nothing loaded (Ollama unloads idle models after a few minutes)
+        loaded = eval_metrics.ollama_models(timeout=HEALTH_OLLAMA_TIMEOUT_S)
+        used = eval_metrics.gpu_used_mib(timeout=HEALTH_GPU_TIMEOUT_S)
+        if gpu_total["mib"] is None:
+            gpu_total["mib"] = eval_metrics.gpu_total_mib(timeout=HEALTH_GPU_TIMEOUT_S)
+        agent = state["agent"]
+        active = state["active"]
+        if agent is not None and active:
+            from ingestion.ingest import collection_name_for
+            active_doc = {"path": active, "name": Path(active).name,
+                          "collection": collection_name_for(active)}
+        else:
+            active_doc = None
+        vram = None
+        if used is not None:
+            vram = {"used_mib": used, "total_mib": gpu_total["mib"],
+                    #: per-model share as Ollama reports it; None when Ollama is down
+                    "models": None if loaded is None
+                    else {name: m["vram"] for name, m in loaded.items()}}
+        return {
+            "ollama": loaded is not None,
+            "ollama_loaded": None if loaded is None else sorted(loaded),
+            "agent_loaded": agent is not None,
+            "active_doc": active_doc,
+            "model": agent_model(agent) if agent is not None else None,
+            "vram": vram,
+            "vram_note": None if vram is not None
+            else "nvidia-smi unavailable or timed out; VRAM not read",
+        }
 
     @app.get("/docs")
     def docs():

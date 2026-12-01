@@ -220,6 +220,61 @@ def test_activate_switches_only_to_a_listed_doc(tmp_path):
     assert pipe.built[-1] == DEFAULT and docs["active"] == DEFAULT
 
 
+# --------------------------------------------------------------------------
+# /health — eval_metrics' readers patched, so no network, no nvidia-smi
+# --------------------------------------------------------------------------
+
+def health_client(tmp_path, monkeypatch, *, ollama, used=6100, total=12282):
+    import web_main
+    from types import SimpleNamespace
+    calls = {"total": 0}
+
+    def fake_total(timeout):
+        calls["total"] += 1
+        return total
+
+    monkeypatch.setattr(web_main.eval_metrics, "ollama_models", lambda timeout: ollama)
+    monkeypatch.setattr(web_main.eval_metrics, "gpu_used_mib", lambda timeout: used)
+    monkeypatch.setattr(web_main.eval_metrics, "gpu_total_mib", fake_total)
+    agent = FakeAgent()
+    # AgentGraph.llm is ChatOllama.bind_tools(...): the name lives on `.bound.model`
+    agent.llm = SimpleNamespace(bound=SimpleNamespace(model="llama3.1"))
+    app = create_app(agent=agent, runs_path=tmp_path / "none.jsonl", pipeline=FakePipeline(),
+                     upload_dir=tmp_path / "uploads", default_doc=DEFAULT)
+    return TestClient(app), calls
+
+
+def test_health_when_everything_is_up(tmp_path, monkeypatch):
+    loaded = {"llama3.1:latest": {"size": 5211, "vram": 5211, "ctx": 4096}}
+    c, calls = health_client(tmp_path, monkeypatch, ollama=loaded)
+    with c:
+        body = c.get("/health").json()
+        c.get("/health")
+    assert body == {
+        "ollama": True,
+        "ollama_loaded": ["llama3.1:latest"],
+        "agent_loaded": True,
+        "active_doc": {"path": DEFAULT, "name": "default.pdf",
+                       "collection": "VDB_for_test_pdf_s_default.pdf"},
+        "model": "llama3.1",
+        "vram": {"used_mib": 6100, "total_mib": 12282, "models": {"llama3.1:latest": 5211}},
+        "vram_note": None,
+    }
+    assert calls["total"] == 1  # total memory is read once, not on every poll
+
+
+def test_health_is_200_with_ollama_false_when_ollama_is_down(tmp_path, monkeypatch):
+    c, _ = health_client(tmp_path, monkeypatch, ollama=None, used=None, total=None)
+    with c:
+        r = c.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ollama"] is False and body["ollama_loaded"] is None
+    # the agent object is still built — it is Ollama, not Marshall, that is down
+    assert body["agent_loaded"] is True and body["model"] == "llama3.1"
+    assert body["vram"] is None and "nvidia-smi" in body["vram_note"]
+
+
 def test_index_is_served():
     with client() as c:
         r = c.get("/")
