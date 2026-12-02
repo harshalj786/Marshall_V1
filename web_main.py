@@ -16,6 +16,7 @@ Routes:
     GET  /evals          eval_logs/runs.jsonl, newest first, records exactly as written
     GET  /evals/history  the same runs, oldest first, shaped into plottable series
     GET  /health         live state for polling: Ollama up?, agent, document, model, VRAM
+    GET  /decisions      docs/decisions.md parsed into entries, newest first
     POST /ingest         multipart PDF upload -> ingest -> Marshall now reads it
     GET  /docs           the documents Marshall can read, with chunk counts and which is active
     POST /docs/activate  {path} -> Marshall reads that (already ingested) document instead
@@ -55,6 +56,7 @@ from scripts.eval_metrics import turn_timing  # noqa: E402
 
 STATIC_DIR = REPO / "static"
 RUNS_LOG = REPO / "eval_logs" / "runs.jsonl"
+DECISIONS_LOG = REPO / "docs" / "decisions.md"
 
 #: uploads are untrusted: they get a folder of their own, are only ever read as PDFs by
 #: the existing loader, and nothing in them is executed
@@ -342,9 +344,75 @@ def shape_history(runs: list, skipped: int = 0) -> dict:
     }
 
 
+#: the fields of one decision entry, in the order the endpoint returns them
+DECISION_FIELDS = ("title", "date", "status", "decision", "why", "tradeoff")
+_DECISION_FIELD_LINE = re.compile(r"^\s*[-*]\s*([A-Za-z_]+)\s*:\s*(.*)$")
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DECISION_HEADING = re.compile(r"^##(?!#)(\s|$)")
+
+
+def parse_decisions(text: str) -> list:
+    """Every readable entry in a decisions log, newest first. Pure; never raises.
+
+    The file is edited by hand, so this reads it leniently:
+      * an entry starts at a `## ` heading (or a bare `##`) at the start of a line; text before the first
+        one (the file's own header, including its indented format example) is ignored,
+        and `---` separators are optional;
+      * `- key: value` lines may be indented, use `*`, and have any spacing or case;
+        a field may wrap onto following lines, until a blank line or the next field;
+      * unknown keys are ignored, and a missing optional field is null.
+    An entry without a title or a `decision` is skipped, never fatal.
+
+    Order: by date, newest first. Entries are appended at the bottom of the file, so
+    for the same date (or no readable date) the one lower in the file counts as newer;
+    an entry with no readable date sorts after every dated one.
+    """
+    entries, current, field = [], None, None
+    for line in text.splitlines():
+        # `##` alone counts too: an editor trimming trailing spaces turns "## " into
+        # "##", and that must still end the entry above (`###` is not a heading here)
+        if _DECISION_HEADING.match(line):
+            if current is not None:
+                entries.append(current)
+            current, field = {"title": line[2:].strip()}, None
+            continue
+        if current is None:
+            continue  # the header before the first entry
+        stripped = line.strip()
+        if not stripped or stripped == "---":
+            field = None  # a blank line or separator ends any wrapped value
+            continue
+        match = _DECISION_FIELD_LINE.match(line)
+        if match:
+            key = match.group(1).lower()
+            field = key if key in DECISION_FIELDS and key != "title" else None
+            if field:
+                current[field] = match.group(2).strip()
+        elif field:
+            current[field] = f"{current[field]} {stripped}".strip()
+    if current is not None:
+        entries.append(current)
+
+    readable = [{k: (e.get(k) or None) for k in DECISION_FIELDS}
+                for e in entries if e.get("title") and e.get("decision")]
+    readable.reverse()  # lower in the file = newer, before the (stable) date sort
+    readable.sort(key=lambda e: e["date"] if e["date"] and _ISO_DATE.match(e["date"])
+                  else "", reverse=True)
+    return readable
+
+
+def read_decisions(path: Path = DECISIONS_LOG) -> list:
+    """The decisions log as entries; [] when the file is missing or unreadable."""
+    try:
+        return parse_decisions(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
 def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPipeline] = None,
                upload_dir: Path = UPLOAD_DIR, default_doc: Optional[str] = None,
-               max_upload_bytes: int = MAX_UPLOAD_BYTES) -> FastAPI:
+               max_upload_bytes: int = MAX_UPLOAD_BYTES,
+               decisions_path: Path = DECISIONS_LOG) -> FastAPI:
     if default_doc is None:
         from chat_main import DEFAULT_DOCUMENT
         default_doc = DEFAULT_DOCUMENT
@@ -425,6 +493,10 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
     @app.get("/evals")
     def evals():
         return read_runs(runs_path)
+
+    @app.get("/decisions")
+    def decisions():
+        return read_decisions(decisions_path)
 
     @app.get("/evals/history")
     def evals_history(last: Optional[int] = Query(None, ge=1)):

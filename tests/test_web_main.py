@@ -341,6 +341,95 @@ def test_a_document_that_fails_to_open_leaves_the_old_one_in_place(real_agent):
 
 
 # --------------------------------------------------------------------------
+# /decisions — docs/decisions.md parsed leniently
+# --------------------------------------------------------------------------
+
+DECISIONS_MD = """# Decisions
+
+Format example, indented so it is NOT an entry:
+
+    ## <short title>
+    - decision: what we decided
+
+---
+
+## Older decision
+- date: 2026-11-30
+- status: accepted
+- decision: Keep one collection
+  per document.
+- why: Documents never mix.
+- tradeoff: No cross-document questions.
+
+---
+
+##   Newer decision
+*   Date:   2026-12-02
+- decision: Swap the store live.
+
+- tradeoff: Mutates a live object.
+"""
+
+
+def decisions_client(tmp_path, text=None):
+    path = tmp_path / "decisions.md"
+    if text is not None:
+        path.write_text(text, encoding="utf-8")
+    app = create_app(agent=FakeAgent(), runs_path=tmp_path / "none.jsonl",
+                     pipeline=FakePipeline(), upload_dir=tmp_path / "uploads",
+                     default_doc=DEFAULT, decisions_path=path)
+    return TestClient(app)
+
+
+def test_decisions_parses_entries_newest_first(tmp_path):
+    with decisions_client(tmp_path, DECISIONS_MD) as c:
+        r = c.get("/decisions")
+    assert r.status_code == 200
+    assert r.json() == [
+        # messy spacing, `*` bullet, capitalised key, blank line inside, no status/why
+        {"title": "Newer decision", "date": "2026-12-02", "status": None,
+         "decision": "Swap the store live.", "why": None,
+         "tradeoff": "Mutates a live object."},
+        # a value wrapped onto a second line is joined
+        {"title": "Older decision", "date": "2026-11-30", "status": "accepted",
+         "decision": "Keep one collection per document.", "why": "Documents never mix.",
+         "tradeoff": "No cross-document questions."},
+    ]
+
+
+def test_decisions_missing_file_is_an_empty_list(tmp_path):
+    with decisions_client(tmp_path) as c:
+        r = c.get("/decisions")
+    assert r.status_code == 200 and r.json() == []
+
+
+def test_decisions_skips_a_malformed_entry(tmp_path):
+    text = DECISIONS_MD + """
+---
+
+## Entry with no decision line
+- date: 2026-12-05
+- why: forgot the decision field
+
+##
+- decision: a heading with no title
+"""
+    with decisions_client(tmp_path, text) as c:
+        titles = [e["title"] for e in c.get("/decisions").json()]
+    assert titles == ["Newer decision", "Older decision"]
+
+
+def test_the_real_decisions_log_parses_completely():
+    """docs/decisions.md is hand-edited: every entry in it must stay readable."""
+    import web_main
+    text = web_main.DECISIONS_LOG.read_text(encoding="utf-8")
+    headings = [l for l in text.splitlines() if l.startswith("## ")]
+    entries = web_main.parse_decisions(text)
+    assert len(entries) == len(headings) > 0
+    assert all(e["date"] and e["status"] and e["why"] and e["tradeoff"] for e in entries)
+
+
+# --------------------------------------------------------------------------
 # /evals/history — the same log, shaped into parallel series
 # --------------------------------------------------------------------------
 
