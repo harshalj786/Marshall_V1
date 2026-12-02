@@ -1,0 +1,23 @@
+three.js 0.170.0 (r170), vendored unmodified from the npm registry. MIT, see LICENSE.
+
+source:  https://registry.npmjs.org/three/-/three-0.170.0.tgz
+  sha1      6087f97aab79e9e9312f9c89fcef6808642dfbb7  (matches the registry's dist.shasum)
+  integrity sha512-FQK+LEpYc0fBD+J8g6oSEyyNzjp+Q7Ks1C568WWaoMRLW+TkNNWmenWeGgJjV105Gd+p/2ql1ZcjYvNiPZBhuQ==
+
+files (tarball path -> here):
+  package/build/three.module.js                   -> three.module.js
+    sha256 ce1fa418de16a19495a9f72495580e3015d7745c296d3ce0485897f902ddedfb
+  package/examples/jsm/controls/OrbitControls.js  -> OrbitControls.js
+    sha256 80efaadea4f8a636a65fb0bd08bfef62f3d93a0bb94e2e7500f23176c5c07f4e
+  package/LICENSE                                 -> LICENSE
+
+served at /static/vendor/three/ (the existing StaticFiles mount on /static).
+
+three.module.js is self-contained (no imports). OrbitControls.js imports the bare
+specifier 'three', so a page using it needs an import map:
+  <script type="importmap">
+    {"imports": {"three": "/static/vendor/three/three.module.js"}}
+  </script>
+
+To upgrade: fetch the new tarball, check its sha against the registry, copy the
+same three files, and update this file.
