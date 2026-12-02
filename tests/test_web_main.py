@@ -12,7 +12,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from pipeline_lg import SUMMARY_MESSAGE_TEMPLATE  # noqa: E402
+from pipeline_lg import (SUMMARY_MESSAGE_TEMPLATE, AgentGraph,  # noqa: E402
+                         document_switch_message, is_document_switch_message)
 from web_main import create_app, turn_messages  # noqa: E402
 
 META = {"total_duration": 2_000_000_000, "load_duration": 100_000_000,
@@ -26,6 +27,7 @@ class FakeAgent:
         self.history = {}
         self.fail = fail
         self.calls = []
+        self.switched = []
 
     def invoke(self, query, config=None):
         if self.fail:
@@ -44,6 +46,15 @@ class FakeAgent:
 
     def get_history(self, thread_id="default"):
         return self.history.get(thread_id, [])
+
+    def switch_document(self, path):
+        """Like AgentGraph.switch_document: same object, every live thread gets the marker."""
+        self.switched.append(path)
+        marked = []
+        for thread_id, history in sorted(self.history.items()):
+            history.append(document_switch_message(path))
+            marked.append(thread_id)
+        return marked
 
 
 def client(agent=None, runs_path=None):
@@ -136,9 +147,10 @@ class FakePipeline:
         return FakeAgent()
 
 
-def doc_client(tmp_path, pipeline, **kw):
-    app = create_app(agent=FakeAgent(), runs_path=tmp_path / "none.jsonl", pipeline=pipeline,
-                     upload_dir=tmp_path / "uploads", default_doc=DEFAULT, **kw)
+def doc_client(tmp_path, pipeline, agent=None, **kw):
+    app = create_app(agent=agent or FakeAgent(), runs_path=tmp_path / "none.jsonl",
+                     pipeline=pipeline, upload_dir=tmp_path / "uploads", default_doc=DEFAULT,
+                     **kw)
     return TestClient(app)
 
 
@@ -147,19 +159,20 @@ def upload(c, name="report.pdf", data=PDF):
 
 
 def test_ingest_saves_ingests_and_switches_marshall_to_the_new_doc(tmp_path):
-    pipe = FakePipeline(chunks=7)
-    with doc_client(tmp_path, pipe) as c:
+    pipe, agent = FakePipeline(chunks=7), FakeAgent()
+    with doc_client(tmp_path, pipe, agent) as c:
         r = upload(c)
         docs = c.get("/docs").json()
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["ok"] and body["filename"] == "report.pdf" and body["chunks"] == 7
-    assert "conversation was reset" in body["note"]
+    assert "now reading report.pdf" in body["note"]
     saved = tmp_path / "uploads" / "report.pdf"
     assert saved.read_bytes() == PDF
-    # the path handed to ingestion is the path the new agent is built over — the
-    # collection name is derived from it, so the two must be the same string
-    assert pipe.ingested == [saved.as_posix()] and pipe.built == [saved.as_posix()]
+    # the path handed to ingestion is the path the agent is switched to (the collection
+    # name is derived from it, so they must be the same string), and nothing is rebuilt
+    assert pipe.ingested == [saved.as_posix()] and agent.switched == [saved.as_posix()]
+    assert pipe.built == []
     assert docs["active"] == saved.as_posix()
     assert [(d["name"], d["chunks"], d["active"]) for d in docs["docs"]] == [
         ("default.pdf", 12, False), ("report.pdf", 7, True)]
@@ -184,13 +197,13 @@ def test_upload_name_cannot_escape_the_upload_folder(tmp_path):
 
 
 def test_failed_ingest_leaves_no_file_and_keeps_the_current_doc(tmp_path):
-    pipe = FakePipeline(ingest_error=RuntimeError("bad xref table"))
-    with doc_client(tmp_path, pipe) as c:
+    pipe, agent = FakePipeline(ingest_error=RuntimeError("bad xref table")), FakeAgent()
+    with doc_client(tmp_path, pipe, agent) as c:
         r = upload(c)
         docs = c.get("/docs").json()
     assert r.status_code == 422 and "bad xref table" in r.json()["detail"]
     assert not (tmp_path / "uploads" / "report.pdf").exists()
-    assert pipe.built == [] and docs["active"] == DEFAULT
+    assert agent.switched == [] and docs["active"] == DEFAULT
 
 
 def test_a_pdf_with_no_text_is_a_failure_not_a_silent_empty_doc(tmp_path):
@@ -210,14 +223,121 @@ def test_a_different_file_with_the_same_name_does_not_overwrite(tmp_path):
 
 
 def test_activate_switches_only_to_a_listed_doc(tmp_path):
-    pipe = FakePipeline()
-    with doc_client(tmp_path, pipe) as c:
+    pipe, agent = FakePipeline(), FakeAgent()
+    with doc_client(tmp_path, pipe, agent) as c:
         upload(c)
         assert c.post("/docs/activate", json={"path": "C:/Windows/win.ini"}).status_code == 404
         r = c.post("/docs/activate", json={"path": DEFAULT})
         docs = c.get("/docs").json()
     assert r.status_code == 200 and r.json()["active"]
-    assert pipe.built[-1] == DEFAULT and docs["active"] == DEFAULT
+    assert agent.switched[-1] == DEFAULT and docs["active"] == DEFAULT
+    assert pipe.built == []  # switched live, never rebuilt
+
+
+# --------------------------------------------------------------------------
+# live document switching
+# --------------------------------------------------------------------------
+
+def test_switching_documents_keeps_the_same_thread_and_conversation(tmp_path):
+    """(a) the web flow: same agent object, same thread, earlier turns intact + marker."""
+    pipe, agent = FakePipeline(), FakeAgent()
+    with doc_client(tmp_path, pipe, agent) as c:
+        c.post("/chat", json={"message": "about the pipes doc", "thread_id": "t"})
+        before = list(agent.get_history("t"))
+        r = upload(c)
+        c.post("/chat", json={"message": "about the new doc", "thread_id": "t"})
+    assert r.json()["threads_marked"] == ["t"]
+    assert "conversation continues" in r.json()["note"]
+    after = agent.get_history("t")
+    assert after[:len(before)] == before                # nothing from before was lost
+    marker = after[len(before)]
+    assert is_document_switch_message(marker) and "report.pdf" in marker.content
+    assert [q for q, _ in agent.calls] == ["about the pipes doc", "about the new doc"]
+    assert pipe.built == []                              # the agent was never rebuilt
+
+
+class _ScriptedChat:
+    """Tool-bound LLM stand-in: answers plainly, and records what it was shown."""
+
+    def __init__(self):
+        self.seen = []
+
+    def invoke(self, messages, **kwargs):
+        from langchain_core.messages import AIMessage
+        self.seen.append(list(messages))
+        return AIMessage(content="ok")
+
+
+@pytest.fixture(scope="module")
+def real_agent(tmp_path_factory):
+    """A real AgentGraph (graph, ToolNode, checkpointer, Chroma) with a fake model."""
+    root = tmp_path_factory.mktemp("switch")
+    (root / "pipes.txt").write_text("Galvanised steel pipes carry the water main.\n",
+                                    encoding="utf-8")
+    (root / "bread.txt").write_text("Sourdough bread rises overnight with wild yeast.\n",
+                                    encoding="utf-8")
+    agent = AgentGraph(file_path=str(root / "pipes.txt"), mode_docs="txt",
+                       persist_directory_path=str(root / "vdb"),
+                       memory_every_n_turns=0, enable_recall_tool=False)
+    agent.llm = _ScriptedChat()
+    return agent, root
+
+
+def search_tool(agent):
+    return next(t for t in agent.tools if t.name == "search_current_doc")
+
+
+def test_switch_document_repoints_the_retriever_without_replacing_anything(real_agent):
+    """(b) same graph, tools, retriever object and model handle; new collection searched."""
+    agent, root = real_agent
+    graph, tools, retrival, llm, saver = (agent.graph, list(agent.tools), agent.retrival,
+                                          agent.summary_llm, agent.checkpointer)
+    old_collection = agent.retrival.collection_name
+    assert "steel pipes" in search_tool(agent).invoke({"query": "what carries water?"})
+
+    agent.switch_document(str(root / "bread.txt"))
+
+    assert agent.graph is graph and agent.tools == tools and agent.checkpointer is saver
+    assert agent.retrival is retrival and agent.summary_llm is llm  # no new model handle
+    assert agent.retrival.collection_name != old_collection
+    # the SAME tool object, bound when the agent was built, now searches the new document
+    assert "Sourdough" in search_tool(agent).invoke({"query": "how does bread rise?"})
+    agent.switch_document(str(root / "pipes.txt"))  # leave the module fixture as found
+
+
+def test_switch_marker_lands_in_the_live_thread_and_the_next_turn_runs(real_agent):
+    """(c) the marker is appended to the thread; the conversation continues after it."""
+    agent, root = real_agent
+    cfg = {"configurable": {"thread_id": "mid-thread"}}
+    agent.invoke("tell me about the pipes", config=cfg)
+    before = list(agent.get_history("mid-thread"))
+    turns = agent.get_turn_count("mid-thread")
+
+    marked = agent.switch_document(str(root / "bread.txt"))
+
+    history = agent.get_history("mid-thread")
+    assert "mid-thread" in marked
+    assert [m.content for m in history[:-1]] == [m.content for m in before]
+    assert is_document_switch_message(history[-1])
+    assert "bread.txt" in history[-1].content and "pipes.txt" in history[-1].content
+    assert agent.graph.get_state(cfg).next == ()  # nothing left queued by the update
+
+    agent.invoke("and now?", config=cfg)
+    assert agent.get_turn_count("mid-thread") == turns + 1  # exactly one more turn
+    shown = agent.llm.seen[-1]
+    # the model sees the marker, and the only SystemMessage is still the first one
+    assert any(is_document_switch_message(m) for m in shown)
+    assert [type(m).__name__ for m in shown].count("SystemMessage") == 1
+    assert type(shown[0]).__name__ == "SystemMessage"
+    agent.switch_document(str(root / "pipes.txt"))
+
+
+def test_a_document_that_fails_to_open_leaves_the_old_one_in_place(real_agent):
+    agent, root = real_agent
+    collection, path = agent.retrival.collection_name, agent.document_path
+    with pytest.raises(Exception):
+        agent.switch_document(str(root / "does-not-exist.txt"))
+    assert agent.retrival.collection_name == collection and agent.document_path == path
 
 
 # --------------------------------------------------------------------------

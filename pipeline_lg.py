@@ -539,6 +539,33 @@ def _message_text(message: BaseMessage) -> str:
     return str(content)
 
 
+#: the note AgentGraph.switch_document leaves in every live thread. Without it, the
+#: thread still holds the previous document's search_current_doc results as ToolMessages,
+#: and the model answers "the document says..." from chunks of a document it is no longer
+#: reading. A HumanMessage, not a SystemMessage: `_with_profile` treats index 0 as the
+#: only system message, and a second one mid-list would break that assumption.
+DOCUMENT_SWITCH_TEMPLATE = (
+    "[Document switched to {name}. Earlier search_current_doc results came from the "
+    "previous document{previous} and no longer apply.]"
+)
+#: set as the marker's `name`, so it can be told apart from what the user typed
+DOCUMENT_SWITCH_MESSAGE_NAME = "document_switch"
+
+
+def document_switch_message(new_path, previous_path=None) -> HumanMessage:
+    previous = f" ({Path(str(previous_path)).name})" if previous_path else ""
+    return HumanMessage(
+        content=DOCUMENT_SWITCH_TEMPLATE.format(name=Path(str(new_path)).name,
+                                                previous=previous),
+        name=DOCUMENT_SWITCH_MESSAGE_NAME,
+    )
+
+
+def is_document_switch_message(message: BaseMessage) -> bool:
+    return (isinstance(message, HumanMessage)
+            and getattr(message, "name", None) == DOCUMENT_SWITCH_MESSAGE_NAME)
+
+
 def is_summary_message(message: BaseMessage) -> bool:
     """True for a summary block this graph injected on an earlier cycle.
 
@@ -776,6 +803,16 @@ class AgentGraph:
             persist_directory_path=persist_directory_path,
             mode=mode_retreiver,
         )
+        #: what switch_document needs to open another document the way this one was
+        #: opened: same store, same chunking (hence the same collection naming), same mode
+        self.document_path = file_path
+        self._retrieval_options = {
+            "mode_docs": mode_docs,
+            "glob_pattern": glob_pattern,
+            "mode_chunks": mode_chunks,
+            "persist_directory_path": persist_directory_path,
+            "mode": mode_retreiver,
+        }
 
         self.user_history_directory_path = user_history_directory_path
         # Ollama serves one model per GPU at a time, so a memory gate asking for a DIFFERENT
@@ -1228,6 +1265,63 @@ class AgentGraph:
     def get_history(self, thread_id: str = "default") -> list[BaseMessage]:
         snapshot = self.graph.get_state({"configurable": {"thread_id": thread_id}})
         return snapshot.values.get("messages", []) if snapshot else []
+
+    def switch_document(self, file_path, mode_docs: Optional[str] = None) -> list[str]:
+        """Point `search_current_doc` at another document, keeping every conversation.
+
+        Returns the thread_ids that received the switch marker.
+
+        Nothing is rebuilt: not the graph, the tools, the ToolNode, the checkpointer or
+        the model handle, so no thread is lost and Ollama is never asked to reload. This
+        works because of how the tool is bound: `make_search_current_doc` closed over
+        `self.retrival` — the OBJECT — and `Retrival.invoke` reads `self.vector_store`
+        on every call. Replacing that attribute on the same object repoints the tool.
+        (Rebinding `self.retrival` to a new object would do nothing: the tool would keep
+        the old one.) This method is the only place that reaches into the retriever.
+
+        The new document is opened exactly the way the first one was (same store, same
+        chunking, same retrieval mode), ingesting it first only if it is not indexed yet.
+        It is opened BEFORE anything is changed, so a document that fails to open leaves
+        the agent reading the old one.
+
+        Every live thread then gets a `document_switch_message`: the old document's
+        search results are still in those threads, and without the marker the model
+        answers from them as if they were the new document.
+
+        NOT thread-safe on its own: the caller must make sure no turn is running on this
+        agent, or a tool call could search mid-swap and a turn could interleave with the
+        marker. web_main holds its turn lock around this call.
+        """
+        options = dict(self._retrieval_options)
+        if mode_docs is not None:
+            options["mode_docs"] = mode_docs
+        fresh = open_retrieval(file_path=file_path, **options)  # may raise: nothing changed yet
+
+        previous = self.document_path
+        self.retrival.vector_store = fresh.vector_store
+        self.retrival.collection_name = fresh.collection_name
+        self.retrival.docs = fresh.docs  # the in-memory case keeps its chunks consistent
+        self.document_path = file_path
+        return self._mark_document_switch(file_path, previous)
+
+    def _mark_document_switch(self, file_path, previous_path) -> list[str]:
+        """Append the switch marker to every thread that has a conversation in it."""
+        thread_ids = {
+            ((checkpoint.config or {}).get("configurable") or {}).get("thread_id")
+            for checkpoint in self.checkpointer.list(None)
+        }
+        marked = []
+        for thread_id in sorted(t for t in thread_ids if t is not None):
+            config = {"configurable": {"thread_id": thread_id}}
+            if not self.get_history(thread_id):
+                continue
+            # as_node left out on purpose: LangGraph attributes the write to the node that
+            # last wrote the thread, so a finished turn stays finished (`next == ()`) in a
+            # plain graph AND a hooked one. as_node="agent" would queue the agent hook.
+            self.graph.update_state(
+                config, {"messages": [document_switch_message(file_path, previous_path)]})
+            marked.append(thread_id)
+        return marked
 
     def truncate_last_response(self, content: str, thread_id: str = "default") -> bool:
         """Rewrite this thread's last answer in place. True when one was rewritten.

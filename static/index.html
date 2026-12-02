@@ -102,7 +102,7 @@
     </form>
     <div id="upload-status" class="muted">
       PDF only, up to 25 MB. Marshall reads one document at a time: uploading switches Marshall
-      to the new one and starts a fresh conversation.
+      to the new one, and the conversation carries on.
     </div>
     <table id="doc-table">
       <thead><tr><th>document</th><th>chunks</th><th></th></tr></thead>
@@ -131,7 +131,7 @@ document.querySelectorAll(".tab").forEach(b => b.onclick = () => {
 
 // ---- chat ----
 const newThread = () => "web-" + Date.now().toString(36);
-let threadId = newThread();   // one conversation per page load, and per document switch
+const threadId = newThread();   // one conversation per page load; document switches keep it
 const log = document.getElementById("log");
 const input = document.getElementById("input");
 const send = document.getElementById("send");
@@ -212,10 +212,9 @@ function showReading(name) {
   r.appendChild(el("b", null, name));
 }
 
-// the server built a new agent, so the old conversation is gone: say so, and use a
-// new thread id so nothing pretends to continue it
+// the server repointed the same agent at another document: the conversation carries
+// on (same thread), so the switch is noted in it rather than starting a new one
 function documentChanged(note) {
-  threadId = newThread();
   bubble("note", note);
 }
 

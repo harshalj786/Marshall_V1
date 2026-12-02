@@ -20,13 +20,13 @@ Routes:
     GET  /docs           the documents Marshall can read, with chunk counts and which is active
     POST /docs/activate  {path} -> Marshall reads that (already ingested) document instead
 
-**One document at a time — that is the agent, not this page.** Each document is its own
-Chroma collection (`ingestion.ingest.collection_name_for`), and `AgentGraph` opens ONE of
-them at construction and binds `search_current_doc` to it. A newly ingested PDF is
-therefore invisible to the running agent; making it searchable means building a new
-agent over it. The rebuild is cheap (ingest already ran, so `open_retrieval` just opens
-the collection) but the new agent starts with an empty conversation, and every response
-that switches documents says so.
+**One document at a time, switched live.** Each document is its own Chroma collection
+(`ingestion.ingest.collection_name_for`), and `search_current_doc` searches the one the
+agent currently has open. Uploading or activating a document calls
+`AgentGraph.switch_document`, which repoints that search at the new collection on the
+SAME agent: the graph, the model handle and every conversation survive, and Ollama is
+never asked to reload. Each live conversation gets a marker message saying the earlier
+document results no longer apply, so the model does not answer from the old document.
 
 Run from the repo root, as with chat_main.py: document paths are relative, and the
 collection name is derived from the path string, so the same string must be used to
@@ -121,6 +121,7 @@ class DocPipeline:
             return None
 
     def build_agent(self, path: str):
+        """Startup only. Switching documents later goes through agent.switch_document."""
         from chat_main import build_agent
         return build_agent(path, self._guest())
 
@@ -375,11 +376,23 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
         return {"path": path, "name": Path(path).name, "chunks": pipeline.chunk_count(path),
                 "active": path == state["active"], "uploaded": path != default_doc}
 
-    def switch_to(path: str) -> None:
-        agent = pipeline.build_agent(path)  # built outside the lock: a turn may be running
+    def switch_to(path: str) -> list:
+        """Repoint the running agent at `path`. Returns the threads that got the marker.
+
+        Under turn_lock for the whole call, including the collection open: no turn may
+        run while the retriever's store is being replaced or the markers are written.
+        A chat request arriving meanwhile simply waits for the switch to finish.
+        """
         with turn_lock:
-            state["agent"] = agent
+            marked = state["agent"].switch_document(path)
             state["active"] = path
+        return marked
+
+    def switch_note(path: str, marked: list) -> str:
+        note = f"Marshall is now reading {Path(path).name}."
+        if marked:
+            note += " The conversation continues; earlier document results are marked as stale."
+        return note
 
     # FastAPI's own Swagger page lives at /docs by default; this app's /docs is the
     # document list, so the built-in pages are switched off rather than shadowed
@@ -469,16 +482,16 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
         # only a listed document: this endpoint must never become "open any path"
         if req.path not in known_docs():
             raise HTTPException(status_code=404, detail=f"unknown document: {req.path}")
+        marked = []
         if req.path != state["active"]:
             try:
-                switch_to(req.path)
+                marked = switch_to(req.path)
             except Exception as exc:
                 raise HTTPException(status_code=500,
                                     detail=f"could not open {req.path}: "
                                            f"{type(exc).__name__}: {exc}") from exc
-        return {**doc_entry(req.path),
-                "note": f"Marshall is now reading {Path(req.path).name}. "
-                        f"The conversation was reset."}
+        return {**doc_entry(req.path), "threads_marked": marked,
+                "note": switch_note(req.path, marked)}
 
     @app.post("/ingest")
     def ingest(file: UploadFile = File(...)):
@@ -513,7 +526,7 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
                 )) from exc
 
         try:
-            switch_to(path)
+            marked = switch_to(path) if path != state["active"] else []
         except Exception as exc:
             raise HTTPException(status_code=500, detail=(
                 f"{target.name} was ingested ({chunks} chunks) but Marshall could not "
@@ -524,8 +537,8 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
             "path": path,
             "chunks": chunks,
             "active": True,
-            "note": f"Ingested {target.name} ({chunks} chunks). Marshall is now reading it. "
-                    f"The conversation was reset.",
+            "threads_marked": marked,
+            "note": f"Ingested {target.name} ({chunks} chunks). " + switch_note(path, marked),
         }
 
     @app.get("/")
