@@ -1,5 +1,4 @@
-from ingestion.ingest import ensure_ingested
-from retreival.retrieval import Retrival
+from retreival.retrieval import open_retrieval
 from langchain_core.runnables import Runnable
 from typing import Optional,Literal
 from langchain_core.prompts import PromptTemplate,ChatPromptTemplate,MessagesPlaceholder
@@ -22,14 +21,15 @@ class NRagPipeline(Runnable):
         self.mode_retreiver = mode_retreiver
         #ingestion is a separate step now: this loads, chunks and embeds only when the
         #collection is missing, and otherwise opens what an earlier run wrote (R1)
-        self.collection_name = ensure_ingested(
+        self.obj_3 = open_retrieval(
             file_path=self.file_path,
             mode_docs=self.mode_docs,
             glob_pattern=self.glob_pattern,
             mode_chunks=self.mode_chunks,
             persist_directory_path=self.directory_path,
+            mode=self.mode_retreiver,
         )
-        self.obj_3 = Retrival(mode=self.mode_retreiver,collection_name=self.collection_name,path=self.directory_path)
+        self.collection_name = self.obj_3.collection_name
     def invoke(self,input,config=None):
         #putting k here gives the power for how much context we want to send to the llm
         k : Optional[int] = input.get("k",4)
@@ -78,14 +78,15 @@ class ChatRagPipeline(Runnable):
         self.mode_chunks = mode_chunks
         self.directory_path = persist_directory_path
         self.mode_retreiver = mode_retreiver
-        self.collection_name = ensure_ingested(
+        self.obj_3 = open_retrieval(
             file_path=self.file_path,
             mode_docs=self.mode_docs,
             glob_pattern=self.glob_pattern,
             mode_chunks=self.mode_chunks,
             persist_directory_path=self.directory_path,
+            mode=self.mode_retreiver,
         )
-        self.obj_3 = Retrival(mode=self.mode_retreiver,collection_name=self.collection_name,path =self.directory_path)
+        self.collection_name = self.obj_3.collection_name
     def invoke(self,input_dict,config=None):
         chat_history = []
         k : Optional[int] = input_dict.get("k",4)
@@ -145,14 +146,15 @@ class ChatRagPipelineWithMemory(Runnable):
         self.mode_retreiver = mode_retreiver
         self.user_history_directory_path = user_history_directory_path
         self.chat_history = []
-        self.collection_name = ensure_ingested(
+        self.obj_3 = open_retrieval(
             file_path=self.file_path,
             mode_docs=self.mode_docs,
             glob_pattern=self.glob_pattern,
             mode_chunks=self.mode_chunks,
             persist_directory_path=self.directory_path,
+            mode=self.mode_retreiver,
         )
-        self.obj_3 = Retrival(mode=self.mode_retreiver,collection_name=self.collection_name,path =self.directory_path)
+        self.collection_name = self.obj_3.collection_name
     def invoke(self,input_dict,config=None):
         k : Optional[int] = input_dict.get("k",4)
         lambda_mult : Optional[float] = input_dict.get("lambda_mult",0.5)

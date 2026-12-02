@@ -260,6 +260,24 @@ def test_graph_constructors_still_work(workspace):
         assert obj.retrival.invoke({"query": "what is Marshall?", "k": 2})["context"], cls.__name__
 
 
+def test_constructors_work_without_a_persist_directory(workspace):
+    """persist_directory_path=None (every constructor's default) is an in-memory store.
+
+    5b2c04f broke this for all six: ensure_ingested built the store, threw it away with
+    nothing on disk, and Retrival then opened by name and raised CollectionNotFoundError.
+    The chunks must reach the same Retrival that queries them.
+    """
+    from pipeline import ChatRagPipeline, ChatRagPipelineWithMemory, NRagPipeline
+    from pipeline_lg import AgentGraph, ChatRagGraph, ChatRagWithMemoryGraph
+
+    for cls, attr in ((NRagPipeline, "obj_3"), (ChatRagPipeline, "obj_3"),
+                      (ChatRagPipelineWithMemory, "obj_3"), (ChatRagGraph, "retrival"),
+                      (ChatRagWithMemoryGraph, "retrival"), (AgentGraph, "retrival")):
+        obj = cls(file_path=str(workspace["doc"]), mode_docs="txt", mode_retreiver="simple")
+        r = getattr(obj, attr)
+        assert r.invoke({"query": "what is Marshall?", "k": 2})["context"], cls.__name__
+
+
 def test_pipelines_ingest_on_a_cold_index(tmp_path):
     """The constructors must still work end to end when nothing has been ingested yet."""
     doc = tmp_path / "doc.txt"

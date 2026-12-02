@@ -20,9 +20,8 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnableConfig
 from langchain_community.llms import Ollama
 
-from ingestion.ingest import ensure_ingested
 from ingestion.vector_db import sanitize_collection_name
-from retreival.retrieval import Retrival
+from retreival.retrieval import open_retrieval
 from memory.long_term_memory import UserMemory, DEFAULT_MEMORY_MODEL
 from memory.reconciliation import find_safe_cut_point
 from tools import (
@@ -119,17 +118,13 @@ class ChatRagGraph:
         # ingestion runs only when the index is not already on disk, then retrieval OPENS
         # what it wrote — so a second session over the same document loads, chunks and
         # embeds nothing (R1). The calling pattern is unchanged.
-        collection = ensure_ingested(
+        self.retrival = open_retrieval(
             file_path=file_path,
             mode_docs=mode_docs,
             glob_pattern=glob_pattern,
             mode_chunks=mode_chunks,
             persist_directory_path=persist_directory_path,
-        )
-        self.retrival = Retrival(
             mode=mode_retreiver,
-            collection_name=collection,
-            path=persist_directory_path,
         )
         self.llm = Ollama(model="mistral", temperature=0)
         self.parser = StrOutputParser()
@@ -225,17 +220,13 @@ class ChatRagWithMemoryGraph:
                  mode_retreiver: Optional[Literal["mmr", "simple", "mqr", "wiki"]] = "simple",
                  user_history_directory_path: Optional[str] = None,
                  memory_model: str = DEFAULT_MEMORY_MODEL):
-        collection = ensure_ingested(
+        self.retrival = open_retrieval(
             file_path=file_path,
             mode_docs=mode_docs,
             glob_pattern=glob_pattern,
             mode_chunks=mode_chunks,
             persist_directory_path=persist_directory_path,
-        )
-        self.retrival = Retrival(
             mode=mode_retreiver,
-            collection_name=collection,
-            path=persist_directory_path,
         )
         self.user_history_directory_path = user_history_directory_path
         # the model UserMemory compresses with, separate from this graph's generation model:
@@ -777,17 +768,13 @@ class AgentGraph:
         # startup cost is the first thing §10 names as fatal to a voice session: this used
         # to load, chunk and embed the whole document before the agent could say anything.
         # Now it ingests only on a cold index and otherwise opens the existing one.
-        collection = ensure_ingested(
+        self.retrival = open_retrieval(
             file_path=file_path,
             mode_docs=mode_docs,
             glob_pattern=glob_pattern,
             mode_chunks=mode_chunks,
             persist_directory_path=persist_directory_path,
-        )
-        self.retrival = Retrival(
             mode=mode_retreiver,
-            collection_name=collection,
-            path=persist_directory_path,
         )
 
         self.user_history_directory_path = user_history_directory_path

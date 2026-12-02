@@ -1,5 +1,6 @@
 from langchain_community.retrievers import WikipediaRetriever
 from ingestion.vector_db import BuildKnowledge, sanitize_collection_name
+from ingestion.ingest import collection_name_for, ensure_ingested, load_chunks
 from langchain_core.runnables import Runnable
 from langchain_core.documents import Document
 from typing import Literal,Optional
@@ -101,3 +102,27 @@ Return exactly this format:
                 "context" : docs,
                 "mode": self.mode
             }
+
+def open_retrieval(file_path,
+                   mode_docs: Optional[str] = "pdf",
+                   glob_pattern: Optional[str] = None,
+                   mode_chunks: Optional[Literal["recursive", "semantic"]] = "recursive",
+                   persist_directory_path: Optional[str] = None,
+                   mode: Literal["mmr", "simple", "mqr", "wiki"] = "simple") -> "Retrival":
+    """A `Retrival` over `file_path`: what every pipeline constructor needs.
+
+    On disk: ingest only if the collection is missing, then open it by name (R1, free
+    warm start). In memory (`persist_directory_path=None`, every constructor's default):
+    there is nothing to open by name later, so the chunks go to the one `Retrival` that
+    builds AND queries the store. Splitting those two steps here is what broke every
+    pipeline built without a persist path in 5b2c04f.
+    """
+    if persist_directory_path:
+        name = ensure_ingested(file_path=file_path, mode_docs=mode_docs,
+                               glob_pattern=glob_pattern, mode_chunks=mode_chunks,
+                               persist_directory_path=persist_directory_path)
+        return Retrival(mode=mode, collection_name=name, path=persist_directory_path)
+    chunks = load_chunks(file_path, mode_docs=mode_docs, glob_pattern=glob_pattern,
+                         mode_chunks=mode_chunks)
+    return Retrival(docs=chunks, mode=mode, collection_name=collection_name_for(file_path),
+                    path=None)
