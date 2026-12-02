@@ -33,6 +33,7 @@ Run from the repo root, as with chat_main.py: document paths are relative, and t
 collection name is derived from the path string, so the same string must be used to
 ingest a document and to open it.
 """
+import importlib
 import json
 import re
 import sys
@@ -51,7 +52,7 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
 from scripts import eval_metrics  # noqa: E402
-from scripts.eval_contract import CheckRecord, record_passed  # noqa: E402
+from scripts.eval_contract import ERROR, FAIL, PASS, CheckRecord, record_passed  # noqa: E402
 from scripts.eval_metrics import turn_timing  # noqa: E402
 
 STATIC_DIR = REPO / "static"
@@ -275,7 +276,95 @@ def _distinct(values):
     return seen[0] if len(seen) == 1 else ", ".join(map(str, seen))
 
 
-def shape_history(runs: list, skipped: int = 0) -> dict:
+#: where each check's baseline is defined. Read from there, never copied: a check's case
+#: list IS the baseline (`must_pass=False` = a known boundary, `known_gap` = why), and
+#: KNOWN-BOUNDARY in a record is that same flag applied by check_memory.aggregate.
+BASELINE_SOURCES = {
+    "routing": "scripts.check_routing",
+    "memory": "scripts.check_memory",
+    "persona": "scripts.check_persona",
+}
+
+
+def check_baseline(module_name: str) -> Optional[dict]:
+    """One check's baseline, read off its case definitions. None if it cannot be read.
+
+    Importing the checks is cheap (~0.1 s, once per process): voice_main defers its
+    voice stack, so nothing heavy loads. Any failure, or a case without an id or a
+    boolean must_pass, gives None for that check rather than a guessed baseline.
+    """
+    try:
+        module = importlib.import_module(module_name)
+        items = getattr(module, "CASES", None) or getattr(module, "ROUTES", None)
+        if not items:
+            return None
+        cases = []
+        for item in items:
+            case_id = getattr(item, "id", None) or getattr(item, "name", None)
+            must_pass = getattr(item, "must_pass", None)
+            if not case_id or not isinstance(must_pass, bool):
+                return None
+            runs = getattr(item, "runs", None)  # memory/persona: (k, n); routing: none
+            cases.append({"id": case_id, "must_pass": must_pass,
+                          "known_gap": getattr(item, "known_gap", "") or None,
+                          "k_of_n": list(runs) if runs else None})
+        date = getattr(module, "BASELINE_DATE", None)
+        return {
+            "date": date if isinstance(date, str) else None,
+            "must_pass": [c["id"] for c in cases if c["must_pass"]],
+            "boundary": [c["id"] for c in cases if not c["must_pass"]],
+            "cases": cases,
+        }
+    except Exception:
+        return None
+
+
+def load_baseline() -> Optional[dict]:
+    """Every check's baseline; None when none of them can be read."""
+    checks = {name: check_baseline(module) for name, module in BASELINE_SOURCES.items()}
+    if not any(checks.values()):
+        return None
+    dates = {c["date"] for c in checks.values() if c and c["date"]}
+    return {
+        #: the one date the dated checks share; null if they ever disagree (then read
+        #: each check's own). Routing has no baseline date at all.
+        "date": dates.pop() if len(dates) == 1 else None,
+        "source": "case definitions (must_pass / known_gap) in "
+                  + ", ".join(f"{m.replace('.', '/')}.py" for m in BASELINE_SOURCES.values()),
+        "checks": checks,
+    }
+
+
+def _vs_baseline(entry: Optional[dict], base: Optional[dict]) -> tuple:
+    """(label, boundaries_cleared, must_pass_missed) for one check in one run.
+
+    Compares what the run's cases did against TODAY's baseline. It reads verdicts
+    only and never re-scores: `passed` (record_passed) is untouched and can disagree
+    — a pre-baseline run that FAILed a case which is now a known boundary was a
+    failure then, and is "same" against the baseline now.
+
+      worse   a must-pass case FAILed, any case ERRORed, or the check could not run
+      better  nothing worse, and at least one known boundary PASSed (cleared)
+      same    otherwise
+    Cases the baseline does not know (renamed or retired since) are not judged.
+    """
+    if base is None or entry is None or entry.get("status") == NOT_BUILT:
+        return None, None, None
+    raw = entry.get("record")
+    cases = raw.get("cases") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or raw.get("error") or not cases:
+        return "worse", [], []
+    must = set(base["must_pass"])
+    boundary = set(base["boundary"])
+    verdicts = {c.get("id"): c.get("verdict") for c in cases if isinstance(c, dict)}
+    cleared = [i for i in base["boundary"] if verdicts.get(i) == PASS]
+    missed = [i for i in base["must_pass"] if verdicts.get(i) in (FAIL, ERROR)]
+    errored = any(v == ERROR for i, v in verdicts.items() if i in boundary)
+    label = "worse" if missed or errored else "better" if cleared else "same"
+    return label, cleared, missed
+
+
+def shape_history(runs: list, skipped: int = 0, baseline: Optional[dict] = None) -> dict:
     """Runs (oldest first) as parallel arrays: index i of every series is runs[i].
 
     Pure. Every series has exactly len(runs) entries, with None where a run has no
@@ -288,23 +377,32 @@ def shape_history(runs: list, skipped: int = 0) -> dict:
                 names.append(entry.get("check"))
 
     out_runs, vram, vram_source, wall_total = [], [], [], []
-    checks = {n: {"passed": [], "wall_seconds": [], "cases": []} for n in names}
+    checks = {n: {"passed": [], "wall_seconds": [], "cases": [], "vs_baseline": [],
+                  "boundaries_cleared": [], "must_pass_missed": []} for n in names}
+    base_checks = (baseline or {}).get("checks") or {}
+    base_date = (baseline or {}).get("date")
     for i, run in enumerate(runs):
         entries = {e.get("check"): e for e in run.get("checks") or [] if isinstance(e, dict)}
         records = [e.get("record") for e in entries.values()
                    if isinstance(e.get("record"), dict)]
         settings = run.get("settings") or {}
 
-        verdicts, walls = [], []
+        verdicts, walls, labels = [], [], []
         for name in names:
             passed, wall, count = _check_point(entries.get(name))
+            label, cleared, missed = _vs_baseline(entries.get(name), base_checks.get(name))
             checks[name]["passed"].append(passed)
             checks[name]["wall_seconds"].append(wall)
             checks[name]["cases"].append(count)
+            checks[name]["vs_baseline"].append(label)
+            checks[name]["boundaries_cleared"].append(cleared)
+            checks[name]["must_pass_missed"].append(missed)
             if passed is not None:
                 verdicts.append(passed)
             if wall is not None:
                 walls.append(wall)
+            if label is not None:
+                labels.append(label)
 
         out_runs.append({
             "index": i,
@@ -317,6 +415,12 @@ def shape_history(runs: list, skipped: int = 0) -> dict:
             "num_ctx": settings.get("num_ctx") or _distinct(r.get("num_ctx") for r in records),
             "exit_code": run.get("exit_code"),
             "passed": all(verdicts) if verdicts else None,
+            #: worst label across the run's checks: one worse check makes the run worse
+            "vs_baseline": ("worse" if "worse" in labels else "better" if "better" in labels
+                            else "same" if labels else None),
+            #: the run predates the baseline it is being compared against
+            "before_baseline": (None if not base_date or not run.get("timestamp")
+                                else str(run["timestamp"])[:10] < base_date),
         })
         wall_total.append(sum(walls) if walls else None)
 
@@ -341,6 +445,7 @@ def shape_history(runs: list, skipped: int = 0) -> dict:
         "vram_peak_mib": vram,
         "vram_peak_source": vram_source,
         "wall_seconds": wall_total,
+        "baseline": baseline,
     }
 
 
@@ -412,7 +517,8 @@ def read_decisions(path: Path = DECISIONS_LOG) -> list:
 def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPipeline] = None,
                upload_dir: Path = UPLOAD_DIR, default_doc: Optional[str] = None,
                max_upload_bytes: int = MAX_UPLOAD_BYTES,
-               decisions_path: Path = DECISIONS_LOG) -> FastAPI:
+               decisions_path: Path = DECISIONS_LOG,
+               baseline_loader=load_baseline) -> FastAPI:
     if default_doc is None:
         from chat_main import DEFAULT_DOCUMENT
         default_doc = DEFAULT_DOCUMENT
@@ -504,7 +610,11 @@ def create_app(agent=None, runs_path: Path = RUNS_LOG, pipeline: Optional[DocPip
         runs, skipped = load_runs(runs_path)
         if last is not None:
             runs = runs[-last:]
-        return shape_history(runs, skipped)
+        try:
+            baseline = baseline_loader()
+        except Exception:
+            baseline = None  # an unreadable baseline is null, never a failed history
+        return shape_history(runs, skipped, baseline)
 
     @app.get("/health")
     def health():

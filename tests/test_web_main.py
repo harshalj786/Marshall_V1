@@ -501,6 +501,95 @@ def test_history_shapes_runs_into_aligned_series(tmp_path):
         assert len(series) == h["count"]
 
 
+#: a baseline in the shape load_baseline() returns, for the routing and memory checks
+FAKE_BASELINE = {
+    "date": "2026-11-23", "source": "test",
+    "checks": {
+        "routing": {"date": None, "must_pass": ["math", "wiki"], "boundary": [],
+                    "cases": []},
+        "memory": {"date": "2026-11-23", "must_pass": ["diet"], "boundary": ["pet"],
+                   "cases": []},
+        "persona": None,  # unreadable for this check: compared as "no baseline"
+    },
+}
+
+
+def baseline_client(tmp_path, log, loader):
+    app = create_app(agent=FakeAgent(), runs_path=log, pipeline=FakePipeline(),
+                     upload_dir=tmp_path / "uploads", default_doc=DEFAULT,
+                     baseline_loader=loader)
+    return TestClient(app)
+
+
+def test_real_baseline_is_read_from_the_checks_and_shaped():
+    """The baseline comes from the checks' own case lists — not a copy in web_main."""
+    import scripts.check_memory as cm
+    import scripts.check_persona as cp
+    import scripts.check_routing as cr
+    from web_main import load_baseline
+
+    b = load_baseline()
+    assert b["date"] == cm.BASELINE_DATE
+    memory, persona, routing = (b["checks"][n] for n in ("memory", "persona", "routing"))
+    assert memory["date"] == cm.BASELINE_DATE and persona["date"] == cp.BASELINE_DATE
+    assert routing["date"] is None  # routing has no baseline date; none is invented
+    # exactly the cases each check marks must_pass=False — the KNOWN-BOUNDARY source
+    assert memory["boundary"] == [c.id for c in cm.CASES if not c.must_pass]
+    assert memory["must_pass"] == [c.id for c in cm.CASES if c.must_pass]
+    assert persona["boundary"] == [c.id for c in cp.CASES if not c.must_pass]
+    assert routing["boundary"] == [r.name for r in cr.ROUTES if not r.must_pass]
+    pet = next(c for c in memory["cases"] if c["id"] == "pet")
+    assert pet["known_gap"] == next(c.known_gap for c in cm.CASES if c.id == "pet")
+    paraphrase = next(c for c in memory["cases"] if c["id"] == "paraphrase")
+    assert paraphrase["k_of_n"] == list(next(c.runs for c in cm.CASES if c.id == "paraphrase"))
+
+
+def test_runs_are_compared_against_the_baseline(tmp_path):
+    cleared = {"timestamp": "2026-11-25T00:00:00+00:00", "commit": "ddd",
+               "checks": [check("memory", [case("pet", "PASS"), case("diet", "PASS")])]}
+    log = write_log(tmp_path / "runs.jsonl", RUN_OLD, RUN_FAIL, RUN_DOWN, cleared)
+    with baseline_client(tmp_path, log, lambda: FAKE_BASELINE) as c:
+        h = c.get("/evals/history").json()
+
+    assert h["baseline"] == FAKE_BASELINE
+    memory, routing, persona = (h["checks"][n] for n in ("memory", "routing", "persona"))
+    # RUN_FAIL: must-pass `diet` FAILed -> worse; `pet` was a KNOWN-BOUNDARY -> not cleared
+    # cleared run: boundary `pet` PASSed and nothing missed -> better
+    assert memory["vs_baseline"] == [None, "worse", None, "better"]
+    assert memory["must_pass_missed"] == [None, ["diet"], None, []]
+    assert memory["boundaries_cleared"] == [None, [], None, ["pet"]]
+    assert routing["vs_baseline"] == ["same", "same", None, None]
+    # persona has no readable baseline, so its run is not compared at all
+    assert persona["vs_baseline"] == [None, None, None, None]
+    assert [r["vs_baseline"] for r in h["runs"]] == ["same", "worse", None, "better"]
+    # RUN_OLD (12 Nov) predates the 23 Nov baseline it is compared against
+    assert [r["before_baseline"] for r in h["runs"]] == [True, False, False, False]
+    # comparing never re-scores: `passed` is still record_passed
+    assert memory["passed"] == [None, False, None, True]
+
+
+def test_history_degrades_when_the_baseline_is_missing_or_broken(tmp_path):
+    log = write_log(tmp_path / "runs.jsonl", RUN_OLD, RUN_FAIL)
+
+    def broken():
+        raise ImportError("check module moved")
+
+    for loader in (lambda: None, broken):
+        with baseline_client(tmp_path, log, loader) as c:
+            r = c.get("/evals/history")
+        assert r.status_code == 200
+        h = r.json()
+        assert h["baseline"] is None
+        assert h["checks"]["routing"]["vs_baseline"] == [None, None]
+        assert h["checks"]["routing"]["passed"] == [True, True]  # history itself intact
+        assert [run["before_baseline"] for run in h["runs"]] == [None, None]
+
+
+def test_check_baseline_is_none_for_an_unreadable_module():
+    from web_main import check_baseline
+    assert check_baseline("scripts.no_such_check") is None
+
+
 def test_history_last_n_keeps_the_newest_runs_oldest_first(tmp_path):
     log = write_log(tmp_path / "runs.jsonl", RUN_OLD, RUN_FAIL, RUN_DOWN)
     with client(runs_path=log) as c:
