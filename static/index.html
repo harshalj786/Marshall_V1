@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Marshall</title>
+<!-- the Scene tab's three.js is vendored (static/vendor/three, see VERSION.txt);
+     OrbitControls imports the bare name "three", which this map resolves -->
+<script type="importmap">
+  {"imports": {"three": "/static/vendor/three/three.module.js"}}
+</script>
 <style>
   :root { --bg:#14161a; --panel:#1c1f25; --line:#2c3038; --text:#d8dbe0; --dim:#8a909b;
           --accent:#6ea8fe; --pass:#5cc98a; --fail:#ef6b6b; --warn:#e0b354; }
@@ -77,6 +82,30 @@
                  cursor:pointer; }
   button.small:disabled { opacity:.5; cursor:default; }
   code { font:12px ui-monospace, Consolas, monospace; }
+
+  #scene { position:relative; }
+  #scene-canvas, #scene-labels { position:absolute; inset:0; }
+  #scene-canvas canvas { display:block; }
+  #scene-labels { pointer-events:none; overflow:hidden; }
+  .lbl { position:absolute; left:0; top:0; white-space:nowrap; text-align:center;
+         font-size:12px; line-height:1.25; padding:2px 6px; border-radius:4px;
+         background:#14161acc; color:var(--text); transition:color .2s, background .2s; }
+  .lbl small { display:block; color:var(--dim); font-size:11px; }
+  .lbl.off { opacity:.55; }
+  .lbl.lit { background:#6ea8fe; color:#0b1020; }
+  .lbl.lit small { color:#0b1020; }
+  .panel { position:absolute; background:#14161ae6; border:1px solid var(--line);
+           border-radius:8px; padding:10px 12px; font-size:12px; min-width:220px; }
+  .panel h4 { margin:0 0 6px; font-size:12px; font-weight:600; color:var(--dim);
+              text-transform:uppercase; letter-spacing:.04em; }
+  .panel .row { display:flex; justify-content:space-between; gap:14px; }
+  .panel .row span:first-child { color:var(--dim); }
+  #scene-health { top:12px; left:12px; }
+  #scene-turn { top:12px; right:12px; max-width:320px; }
+  .bar { height:6px; background:var(--line); border-radius:3px; margin:4px 0 2px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--accent); }
+  .up { color:var(--pass); } .down { color:var(--fail); }
+  #scene-hint { position:absolute; bottom:10px; left:12px; color:var(--dim); font-size:11px; }
 </style>
 </head>
 <body>
@@ -85,6 +114,7 @@
   <button class="tab on" data-tab="chat">Chat</button>
   <button class="tab" data-tab="docs">Docs</button>
   <button class="tab" data-tab="lab">Lab</button>
+  <button class="tab" data-tab="scene">Scene</button>
   <span id="reading"></span>
 </header>
 <main>
@@ -110,6 +140,15 @@
     </table>
   </section>
   <section id="lab"><p class="muted">Loading eval runs…</p></section>
+  <section id="scene">
+    <div id="scene-canvas"></div>
+    <div id="scene-labels"></div>
+    <div class="panel" id="scene-health"><h4>System</h4><div class="muted">waiting for /health…</div></div>
+    <div class="panel" id="scene-turn"><h4>Last turn</h4>
+      <div class="muted">Send a message in Chat: its path lights up here.</div></div>
+    <div id="scene-hint">drag to orbit · scroll to zoom · right-drag to pan ·
+      faded nodes are not bound on the web (guest session)</div>
+  </section>
 </main>
 
 <script>
@@ -183,6 +222,9 @@ document.getElementById("form").onsubmit = async e => {
     wait.className = "msg bot";
     wait.textContent = data.answer || "(empty answer)";
     wait.appendChild(traceBlock(data, performance.now() - started));
+    // the Scene tab listens for this and lights the turn's path
+    window.dispatchEvent(new CustomEvent("marshall:turn",
+      {detail: {...data, wall_ms: performance.now() - started}}));
   } catch (err) {
     wait.className = "msg bot err";
     wait.textContent = "error: " + err.message;
@@ -384,6 +426,270 @@ function runCard(run) {
     lab.appendChild(el("p", "FAIL", "could not load /evals: " + err.message));
   }
 })();
+</script>
+
+<script type="module">
+// ---- scene: Marshall's AgentGraph as an orbitable 3D graph, driven by live data ----
+// 3D is the backdrop; every number and name is HTML overlaid on it (textContent only).
+import * as THREE from "three";
+import { OrbitControls } from "/static/vendor/three/OrbitControls.js";
+
+const section = document.getElementById("scene");
+const holder = document.getElementById("scene-canvas");
+const labelLayer = document.getElementById("scene-labels");
+const healthPanel = document.getElementById("scene-health");
+const turnPanel = document.getElementById("scene-turn");
+const mk = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined && text !== null) n.textContent = text;
+  return n;
+};
+const now = () => performance.now() / 1000;
+const visible = () => section.classList.contains("on") && !document.hidden;
+
+const renderer = new THREE.WebGLRenderer({antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+holder.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x14161a);
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 200);
+camera.position.set(1, 2, 27);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.target.set(0, 1, 0);
+const hemi = new THREE.HemisphereLight(0xffffff, 0x1a1c20, 1.3);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(6, 10, 14);
+scene.add(sun);
+const grid = new THREE.GridHelper(44, 44, 0x2c3038, 0x202329);
+grid.position.y = -8.5;
+scene.add(grid);
+
+// The graph as pipeline_lg.AgentGraph._build_graph wires it. `off` = not bound for the
+// web's guest Session: drawn faded so the architecture is whole but honest.
+const COLORS = {io: 0x9aa4b2, gate: 0xb38cf0, agent: 0x6ea8fe, tool: 0x5cc98a, store: 0xe0b354};
+const GEOMETRY = {
+  io: new THREE.SphereGeometry(0.55, 24, 16),
+  gate: new THREE.OctahedronGeometry(0.75),
+  agent: new THREE.IcosahedronGeometry(1.15, 0),
+  tool: new THREE.BoxGeometry(0.8, 0.8, 0.8),
+  store: new THREE.CylinderGeometry(0.85, 0.85, 1.3, 32),
+};
+const NODE_DEFS = [
+  {id: "query", kind: "io", label: "query", pos: [-11, 0, 0]},
+  {id: "gate", kind: "gate", label: "summarize gate", sub: "count_turn → trim when due", pos: [-7.5, 0, 0]},
+  {id: "memgate", kind: "gate", label: "memory gate", sub: "off: guest session", off: true, pos: [-5.5, 4, 0]},
+  {id: "agent", kind: "agent", label: "ReAct agent", sub: "", pos: [-2.5, 0, 0]},
+  {id: "recall_user_memory", kind: "tool", label: "recall_user_memory", sub: "off: guest session", off: true, pos: [3, 6, 0]},
+  {id: "run_code", kind: "tool", label: "run_code", sub: "off: terminal only", off: true, pos: [3, 4, 1.2]},
+  {id: "calculator", kind: "tool", label: "calculator", pos: [3, 2, 0]},
+  {id: "wikipedia_lookup", kind: "tool", label: "wikipedia_lookup", pos: [3, 0, 1.2]},
+  {id: "web_search", kind: "tool", label: "web_search", pos: [3, -2, 0]},
+  {id: "search_current_doc", kind: "tool", label: "search_current_doc", pos: [3, -4, 1.2]},
+  {id: "check_code", kind: "tool", label: "check_code", sub: "pasted code only", pos: [3, -6, 0]},
+  {id: "memory", kind: "store", label: "user memory", sub: "off: guest session", off: true, pos: [-1, 9, -1]},
+  {id: "chroma", kind: "store", label: "Chroma", sub: "…", pos: [8, -4, 1.2]},
+  {id: "answer", kind: "io", label: "answer", pos: [-2.5, -6, 0]},
+];
+const EDGE_DEFS = [
+  ["query", "gate"], ["gate", "agent"], ["gate", "memgate", true], ["memgate", "agent", true],
+  ["memgate", "memory", true], ["recall_user_memory", "memory", true],
+  ["search_current_doc", "chroma"], ["agent", "answer"],
+  ...NODE_DEFS.filter(n => n.kind === "tool").map(n => ["agent", n.id, n.off]),
+];
+// a tool that reads a store lights it too
+const STORE_OF = {search_current_doc: "chroma", recall_user_memory: "memory"};
+
+const nodes = {};
+for (const d of NODE_DEFS) {
+  const color = new THREE.Color(COLORS[d.kind]);
+  const mat = new THREE.MeshStandardMaterial({
+    color, emissive: color, emissiveIntensity: 0, roughness: .5, metalness: .1,
+    transparent: !!d.off, opacity: d.off ? .28 : 1});
+  const mesh = new THREE.Mesh(GEOMETRY[d.kind], mat);
+  mesh.position.set(...d.pos);
+  scene.add(mesh);
+  const lbl = mk("div", "lbl" + (d.off ? " off" : ""));
+  const title = mk("span", null, d.label);
+  const sub = mk("small", null, d.sub || "");
+  if (!d.sub && d.sub !== "") sub.hidden = true;
+  lbl.append(title, sub);
+  labelLayer.appendChild(lbl);
+  const r = new THREE.Box3().setFromObject(mesh);
+  nodes[d.id] = {...d, mesh, mat, lbl, sub, hits: [], dy: (r.max.y - r.min.y) / 2 + .35};
+}
+const setSub = (id, text) => { nodes[id].sub.textContent = text || ""; nodes[id].sub.hidden = !text; };
+
+const EDGE_BASE = new THREE.Color(0x4a5160), EDGE_LIT = new THREE.Color(0x9fc6ff);
+const edges = {};
+for (const [a, b, off] of EDGE_DEFS) {
+  const geo = new THREE.BufferGeometry().setFromPoints([nodes[a].mesh.position, nodes[b].mesh.position]);
+  const mat = off
+    ? new THREE.LineDashedMaterial({color: EDGE_BASE, dashSize: .3, gapSize: .25, transparent: true, opacity: .35})
+    : new THREE.LineBasicMaterial({color: EDGE_BASE.clone(), transparent: true, opacity: .75});
+  const line = new THREE.Line(geo, mat);
+  if (off) line.computeLineDistances();
+  scene.add(line);
+  edges[a + ">" + b] = {line, mat, off, hits: []};
+}
+const edge = (a, b) => edges[a + ">" + b] || edges[b + ">" + a];
+
+// ---- glow: each hit is a quick rise then an exponential fade ----
+const envelope = d => d < 0 ? 0 : d < .15 ? d / .15 : Math.exp(-(d - .15) / .7);
+const level = (hits, t) => hits.reduce((m, h) => Math.max(m, envelope(t - h)), 0);
+
+// The live path of one /chat turn, from what the response actually reports: the tools
+// that fired, in call order. Every turn passes count_turn (the summarize gate) and the
+// agent; whether summarize_and_trim actually ran is NOT in the response, so the gate
+// only shows the pass-through, never a summary.
+let pending = null;
+function play(turn) {
+  if (!visible()) { pending = turn; return; }   // replay when the tab is shown
+  pending = null;
+  let t = now();
+  const hit = (target, at) => target && target.hits.push(at);
+  hit(nodes.query, t);
+  hit(edge("query", "gate"), t + .2); hit(nodes.gate, t + .35);
+  hit(edge("gate", "agent"), t + .55); hit(nodes.agent, t + .75);
+  t += 1.05;
+  for (const tool of turn.tools || []) {
+    const n = nodes[tool.name];
+    if (!n) continue;   // a tool the scene doesn't draw: still listed in the panel
+    hit(edge("agent", n.id), t); hit(n, t + .2);
+    const store = STORE_OF[n.id];
+    if (store) { hit(edge(n.id, store), t + .4); hit(nodes[store], t + .6); }
+    hit(edge("agent", n.id), t + .7); hit(nodes.agent, t + .9);   // result back to the agent
+    t += 1.1;
+  }
+  hit(edge("agent", "answer"), t); hit(nodes.answer, t + .2);
+}
+
+function row(parent, key, value, cls) {
+  const r = mk("div", "row");
+  r.append(mk("span", null, key), mk("span", cls || null, value));
+  parent.appendChild(r);
+}
+const fmtS = v => v === null || v === undefined ? "–" : v.toFixed(2) + " s";
+
+window.addEventListener("marshall:turn", e => {
+  const turn = e.detail;
+  turnPanel.textContent = "";
+  turnPanel.appendChild(mk("h4", null, "Last turn"));
+  const names = (turn.tools || []).map(x => x.name);
+  row(turnPanel, "path", names.length ? "agent → " + names.join(" → ") + " → answer"
+                                      : "agent → answer (no tool)");
+  const t = turn.timing || {};
+  row(turnPanel, "round trip", fmtS(turn.wall_ms / 1000));
+  row(turnPanel, "model", fmtS(t.model_seconds));
+  row(turnPanel, "load", fmtS(t.load_seconds));
+  row(turnPanel, "tokens", `${t.prompt_tokens ?? "–"} in / ${t.output_tokens ?? "–"} out`);
+  if (turn.document) setSub("chroma", turn.document.split(/[\\/]/).pop());
+  play(turn);
+});
+
+// ---- health: tint the scene by system state; poll only while visible, never overlapped ----
+const TINT = {up: [0x101a24, 0xd6e6ff], down: [0x2a1315, 0xffb4aa], unknown: [0x1c1d20, 0xffffff]};
+let tint = "unknown", polling = false, pollTimer = null;
+const bgTarget = new THREE.Color(TINT.unknown[0]), skyTarget = new THREE.Color(TINT.unknown[1]);
+
+function applyHealth(h, err) {
+  tint = !h ? "unknown" : h.ollama ? "up" : "down";
+  bgTarget.set(TINT[tint][0]); skyTarget.set(TINT[tint][1]);
+  healthPanel.textContent = "";
+  healthPanel.appendChild(mk("h4", null, "System"));
+  if (!h) { row(healthPanel, "server", "unreachable: " + err, "down"); return; }
+  row(healthPanel, "Ollama", h.ollama ? "up" : "down", h.ollama ? "up" : "down");
+  row(healthPanel, "model", h.model || "–");
+  row(healthPanel, "loaded", h.ollama_loaded === null ? "–" : (h.ollama_loaded.join(", ") || "nothing loaded"));
+  row(healthPanel, "document", h.active_doc ? h.active_doc.name : "–");
+  if (h.vram) {
+    const {used_mib: used, total_mib: total} = h.vram;
+    row(healthPanel, "VRAM", total ? `${used} / ${total} MiB` : `${used} MiB`);
+    if (total) {
+      const bar = mk("div", "bar"), fill = mk("i");
+      fill.style.width = Math.min(100, 100 * used / total).toFixed(1) + "%";
+      bar.appendChild(fill);
+      healthPanel.appendChild(bar);
+    }
+    for (const [name, mib] of Object.entries(h.vram.models || {})) row(healthPanel, "  " + name, mib + " MiB");
+  } else {
+    row(healthPanel, "VRAM", h.vram_note || "not read", "muted");
+  }
+  row(healthPanel, "polled", new Date().toLocaleTimeString(), "muted");
+  setSub("agent", h.model || "");
+  setSub("chroma", h.active_doc ? h.active_doc.name : "no document");
+}
+
+async function poll() {
+  if (polling || !visible()) return;   // a down Ollama makes one poll take ~1 s
+  polling = true;
+  try {
+    const r = await fetch("/health");
+    if (!r.ok) throw new Error(r.status + " " + r.statusText);
+    applyHealth(await r.json());
+  } catch (err) {
+    applyHealth(null, err.message);
+  } finally {
+    polling = false;
+    clearTimeout(pollTimer);
+    if (visible()) pollTimer = setTimeout(poll, 4000);   // next one 4 s after this finished
+  }
+}
+
+// ---- render loop: runs only while the Scene tab is on screen ----
+const v = new THREE.Vector3();
+function frame() {
+  const t = now();
+  controls.update();
+  scene.background.lerp(bgTarget, .05);
+  hemi.color.lerp(skyTarget, .05);
+  const w = holder.clientWidth, h = holder.clientHeight;
+  for (const n of Object.values(nodes)) {
+    n.hits = n.hits.filter(x => t - x < 6);
+    const k = n.off ? 0 : level(n.hits, t);
+    n.mat.emissiveIntensity = n.off ? 0 : .12 + 1.5 * k;
+    n.mesh.scale.setScalar(1 + .3 * k);
+    if (n.id === "agent") n.mesh.rotation.y += .004 + .05 * k;
+    v.copy(n.mesh.position); v.y += n.dy * (1 + .3 * k); v.project(camera);
+    n.lbl.style.display = v.z < 1 ? "" : "none";
+    n.lbl.style.transform = `translate(${(v.x * .5 + .5) * w}px, ${(-v.y * .5 + .5) * h}px) translate(-50%, -100%)`;
+    n.lbl.classList.toggle("lit", k > .35);
+  }
+  for (const e of Object.values(edges)) {
+    if (e.off) continue;
+    e.hits = e.hits.filter(x => t - x < 6);
+    const k = level(e.hits, t);
+    e.mat.color.lerpColors(EDGE_BASE, EDGE_LIT, k);
+    e.mat.opacity = .75 + .25 * k;
+  }
+  renderer.render(scene, camera);
+}
+
+function resize() {
+  const w = holder.clientWidth, h = holder.clientHeight;
+  if (!w || !h) return;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(holder);
+
+function onVisibility() {
+  if (visible()) {
+    resize();
+    renderer.setAnimationLoop(frame);
+    poll();
+    if (pending) play(pending);
+  } else {
+    renderer.setAnimationLoop(null);
+    clearTimeout(pollTimer);
+  }
+}
+new MutationObserver(onVisibility).observe(section, {attributes: true, attributeFilter: ["class"]});
+document.addEventListener("visibilitychange", onVisibility);
+window.__scene = {nodes, edges, play, applyHealth, get tint() { return tint; }};   // for checks
 </script>
 </body>
 </html>
