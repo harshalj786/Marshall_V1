@@ -139,6 +139,7 @@ ROUTES = (
 from scripts.eval_contract import (BOUNDARY, ERROR, FAIL, PASS,  # noqa: E402,F401
                                    CaseResult, CheckRecord, write_record)
 from scripts.eval_metrics import case_metrics  # noqa: E402
+from scripts.leaks import machinery_problems, narrated_call_patterns  # noqa: E402
 
 
 @dataclass
@@ -152,6 +153,9 @@ class RouteResult:
     returns: list = field(default_factory=list)
     #: [(tool_name, excerpt)] where the reply DESCRIBED a call it never made
     narrated: list = field(default_factory=list)
+    #: machinery in the final answer (scripts/leaks.py): tokens, tags, thinking text.
+    #: Any of it fails the route, even when the right tool was called.
+    leaks: list = field(default_factory=list)
     answer: str = ""
     seconds: float = 0.0
     error: Optional[str] = None
@@ -222,16 +226,8 @@ def narrated_tool_calls(text: str, tool_names) -> list:
     hits = []
     haystack = text or ""
     for name in tool_names:
-        escaped = re.escape(name)
-        patterns = (
-            #: llama3.1's own function-call token, leaked into the content
-            rf"<function\s*=\s*{escaped}",
-            #: a serialised tool call pasted into the reply, single or double quoted
-            rf"[\"']name[\"']\s*:\s*[\"']{escaped}[\"']",
-            #: `calculator(...)`, `calculator[...]`, `calculator{...}` — a call, not a mention
-            rf"\b{escaped}\s*[\(\[{{]",
-        )
-        for pattern in patterns:
+        #: the shapes live in scripts/leaks.py with the other leak rules
+        for pattern in narrated_call_patterns(name):
             match = re.search(pattern, haystack, re.IGNORECASE)
             if match:
                 start = max(0, match.start() - 20)
@@ -359,6 +355,8 @@ def run_route(agent, route: Route) -> RouteResult:
         calls=observed_calls(history),
         returns=observed_returns(history),
         narrated=_final_narration(history, tool_names),
+        #: graded on the RAW answer, before whitespace is collapsed for display
+        leaks=machinery_problems(str(answer or "")),
         answer=" ".join(str(answer or "").split()),
         seconds=seconds,
         metrics=metrics,
@@ -369,7 +367,11 @@ def run_route(agent, route: Route) -> RouteResult:
     #: likely to be the model quoting itself than the emission bug.
     narration_is_the_failure = bool(result.narrated) and not result.calls
 
-    if route.expected_tool is None:
+    if result.leaks:
+        #: a routed call wrapped in machinery is not a working turn: the user hears the
+        #: garbage. Same rule as the memory and persona checks.
+        result.verdict = FAIL
+    elif route.expected_tool is None:
         if narration_is_the_failure:
             result.verdict = FAIL
         elif result.calls:
@@ -445,6 +447,8 @@ def print_result(result: RouteResult) -> None:
     for name, excerpt in result.narrated:
         marker = "PROSE!" if not result.calls else "prose "
         print(f"  {marker}     {name} described in the reply: ...{excerpt}...")
+    for leak in result.leaks:
+        print(f"  LEAK!      {leak}")
     if result.answer:
         print(f"  answer     {result.answer[:160]}{'...' if len(result.answer) > 160 else ''}")
     print(f"  timing     {result.seconds:.1f}s")
@@ -532,7 +536,8 @@ def _positive_int(text: str) -> int:
 
 def to_case(result: RouteResult) -> CaseResult:
     return CaseResult(id=result.route.name, verdict=result.verdict,
-                      wall_seconds=result.seconds, error=result.error, **result.metrics)
+                      wall_seconds=result.seconds, error=result.error,
+                      detail="; ".join(result.leaks) or None, **result.metrics)
 
 
 def main(argv=None) -> int:

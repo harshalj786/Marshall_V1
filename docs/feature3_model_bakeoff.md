@@ -210,15 +210,26 @@ No model is benchmarked until all six are in.
    `UserMemory`; live pinned at 4096; checks always send think:false; `--num-ctx`.
 3. DONE (Split B) — `size` vs `size_vram` and the loaded context from `/api/ps`
    (schema v5); the idle reading.
-4. Widen the leak lists: Qwen/Alibaba, Gemma/Google, Granite/IBM, and gpt-oss's
-   `to=functions.x`. (Split C, next.)
+4. DONE (Split C): `scripts/leaks.py` is now the only leak list.
+   - Identity (persona): model names fail anywhere (Qwen, Gemma, Tongyi, DeepSeek...).
+     Granite and Phi fail only in a product shape or a self-intro. Vendors (Google,
+     Alibaba, IBM, Microsoft...) fail only in a self-attribution ("I was trained by
+     Google"), never as a mention ("Google was founded in 1998").
+   - Machinery (persona, memory, and now routing): `<think>` and other thinking tags,
+     `<tool_call>`, `[TOOL_CALLS]`, gemma turn and function tags, `</s>`, llama
+     `<function=`, harmony `to=functions.` and fused channel text, untagged reasoning
+     ("the user is asking"). A routing turn that calls the right tool and then leaks
+     machinery now FAILS.
+   - Live re-check, 9 Dec, llama3.1 @ 4096 `--clean`: routing 5/6 (+1 bdy), memory 4/7
+     (+3 bdy), persona 2/5 (+3 bdy), must-pass intact. None of the new rules fired. Same
+     as the baseline.
 5. DONE (Split B) — `scripts/voice_ballast.py`: real Whisper, Kokoro and Silero (NOT the
    embedder: the check process already has it), a warm-up round trip, then hold;
    `run_evals --with-voice` prints and logs the FIT verdict.
 6. DONE (Split B) — `run_evals --clean`: unload all, wait for an empty `/api/ps`, warm the
    candidate at the checks' num_ctx.
 
-The bake-off command, once step 4 is in:
+All six prep steps are in. The bake-off command:
 `python scripts/run_evals.py --model <candidate> --num-ctx 8192 --with-voice`
 
 Centralising model choice (a config module) and deleting mistral are separate tidy-up

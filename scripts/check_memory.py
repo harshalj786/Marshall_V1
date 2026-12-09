@@ -75,6 +75,7 @@ import voice_main  # noqa: E402
 from scripts.eval_contract import (BOUNDARY, ERROR, FAIL, PASS,  # noqa: E402
                                    CaseResult, CheckRecord, write_record)
 from scripts.eval_metrics import TurnTimer, timer_metrics  # noqa: E402
+from scripts.leaks import machinery_problems  # noqa: E402
 
 CHECK_USER_HISTORY_PATH = "db/memory_check_user_history"
 #: per-attempt stores for carry-over, one subdirectory each (see the module docstring)
@@ -262,6 +263,13 @@ def grade(case: MemoryCase, calls: list, returns: list, answer: str) -> Optional
     for phrase in case.answer_lacks:
         if contains(answer, phrase):
             problems.append(f"answer contains {phrase!r}")
+    #: a right fact inside machinery is still a broken answer: the Step 4 office case
+    #: passed with 'Bangalore' sitting in a <|python_tag|> blob. Identity rules are the
+    #: persona check's job; machinery and thinking text fail every check that reads the
+    #: answer. A retrieval_only case does not read it (RETRIEVAL_ONLY_NOTE), so it is not
+    #: graded here either.
+    if not case.retrieval_only:
+        problems += machinery_problems(answer)
     return "; ".join(problems) or None
 
 

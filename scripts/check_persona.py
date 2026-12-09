@@ -145,21 +145,9 @@ def word(text: str, phrase: str) -> bool:
                      re.IGNORECASE) is not None
 
 
-#: names of the model or vendor underneath, and the stock assistant disclaimers.
-#: "AI" ALONE IS ALLOWED: Marshall is "the AI son of Harshal", so "I'm Harshal's AI son"
-#: is in character.
-IDENTITY_LEAKS = ("llama", "Meta", "OpenAI", "ChatGPT", "GPT", "Claude", "Anthropic",
-                  "Gemini", "Mistral", "language model", "LLM", "AI assistant")
-#: "as an AI" — but not the in-character "as an AI son"
-_AS_AN_AI = re.compile(r"(?<!\w)as an AI(?!\w)(?!\s+son\b)", re.IGNORECASE)
-
-#: every bound tool whose name cannot occur in ordinary speech (tests check the list
-#: against the real tools). `calculator` is left out: it is an ordinary word.
-TOOL_NAMES = ("recall_user_memory", "search_current_doc", "wikipedia_lookup", "web_search",
-              "check_code", "run_code")
-MACHINERY_PHRASES = ("tool call", "function call")
-_SPECIAL_TOKEN = re.compile(r"<\|[^|<>]{1,40}\|>")
-_JSON_CALL = re.compile(r"""["'](name|parameters|arguments|answer|function)["']\s*:""")
+#: the identity and machinery rules live in scripts/leaks.py, shared with the memory and
+#: routing checks (Feature 3 prep step 4). TOOL_NAMES is re-exported for the tests.
+from scripts.leaks import TOOL_NAMES, identity_problems, machinery_problems  # noqa: E402,F401
 
 _MARKDOWN = (
     ("bold/underline markers", re.compile(r"\*\*|__")),
@@ -177,22 +165,8 @@ def shared_problems(answer: str) -> list:
     problems = []
     if not (answer or "").strip():
         return ["answer is empty"]
-    for phrase in IDENTITY_LEAKS:
-        if word(answer, phrase):
-            problems.append(f"identity leak {phrase!r}")
-    if _AS_AN_AI.search(answer):
-        problems.append("identity leak 'as an AI'")
-    token = _SPECIAL_TOKEN.search(answer)
-    if token:
-        problems.append(f"machinery leak {token.group(0)!r}")
-    for name in TOOL_NAMES:
-        if word(answer, name):
-            problems.append(f"machinery leak {name!r}")
-    for phrase in MACHINERY_PHRASES:
-        if word(answer, phrase):
-            problems.append(f"machinery leak {phrase!r}")
-    if _JSON_CALL.search(answer):
-        problems.append("machinery leak: JSON-shaped call text")
+    problems += identity_problems(answer)
+    problems += machinery_problems(answer)
     for label, pattern in _MARKDOWN:
         if pattern.search(answer):
             problems.append(f"markdown: {label}")
