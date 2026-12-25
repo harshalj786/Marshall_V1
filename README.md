@@ -152,9 +152,11 @@ GEMINI_API_KEY="your-gemini-key"
 ### Quick start: talk to Marshall
 
 ```bash
-python chat_main.py                  # type; asks for the admin password first (Enter = guest)
-python voice_main.py                 # talk; same password prompt, headphones recommended
+python chat_main.py --file path/to/your.pdf    # type; asks for the admin password first (Enter = guest)
+python voice_main.py --file path/to/your.pdf   # talk; same password prompt, headphones recommended
 ```
+
+The repo ships no sample PDF, so `--file` is needed.
 
 See [Sessions, the admin password and running code](#sessions-the-admin-password-and-running-code).
 
@@ -280,8 +282,8 @@ Set the admin password once (stored as an Argon2id hash in `db/admin/`, never in
 python scripts/set_admin_password.py
 ```
 
-Both entry points ask for it before anything loads — `python chat_main.py` for typing,
-`python voice_main.py` for talking. Press Enter instead for a guest session.
+Both entry points ask for it before anything loads — `python chat_main.py --file path/to/your.pdf`
+for typing, `python voice_main.py --file path/to/your.pdf` for talking. Press Enter instead for a guest session.
 
 | | Guest session | Admin session |
 |---|---|---|
